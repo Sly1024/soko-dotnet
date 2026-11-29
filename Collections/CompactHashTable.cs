@@ -139,7 +139,10 @@ public class CompactHashTable<TValue>
     public bool ContainsKey(ulong key)
     {
         var _table = table;
-        return _table.keys[FindKeyOrEmpty(_table, key)] != 0;
+        // Compare with the key, not just "!= 0": if the key is not present, FindKeyOrEmpty returns an EMPTY slot, and
+        // another thread may insert a different key into that slot before we read it again here - "!= 0" would then
+        // report a key that isn't in the table (that caused a bogus solution state and an endless PrintSolution loop).
+        return _table.keys[FindKeyOrEmpty(_table, key)] == key;
     }
 
     /// <summary>

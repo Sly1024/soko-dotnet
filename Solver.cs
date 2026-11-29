@@ -296,6 +296,9 @@ public partial class Solver(Level level)
         while (state != startStateZ)
         {
             var fromState = forwardVisitedStates[state];
+            // a parent of 0 means the state is missing from the table (the indexer returns an empty slot's default value),
+            // without this check the next lookup (key 0) would match any empty slot and loop forever
+            if (fromState.zHash == 0) throw new InvalidOperationException($"Broken forward chain at state {state:X} after {forwardSteps.Count} steps");
             forwardSteps.Add(fromState);
             state = fromState.zHash;
         }
@@ -306,6 +309,7 @@ public partial class Solver(Level level)
         while (!endStateZs.Contains(state))
         {
             var fromState = /*forwardVisitedStates[state]; */ backwardVisitedStates[state];
+            if (fromState.zHash == 0) throw new InvalidOperationException($"Broken backward chain at state {state:X} after {backwardSteps.Count} steps");
             backwardSteps.Add(fromState);
             state = fromState.zHash;
         }
