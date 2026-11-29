@@ -41,9 +41,15 @@ public class State
     //     return moves.FinishAddRange();
     // }
 
-    public IEnumerable<Move> GetPossiblePushMoves(Move cameFrom)
+    /// <summary>Upper bound of the possible moves (4 directions for each box), the size the move buffer needs</summary>
+    public int MaxMoves => boxPositions.list.Length * 4;
+
+    /// <summary>Writes the possible push moves into `moves` (at least MaxMoves long)</summary>
+    /// <returns>the number of moves written</returns>
+    public int GetPossiblePushMoves(Move cameFrom, Move[] moves)
     {
         reachable.CalculateReachableMap();
+        int count = 0;
 
         int cameFromOffset = 0;
         int cameFromBoxPos = 0;
@@ -92,12 +98,13 @@ public class State
 
                     if (!reachable.Blocked(boxPos + offset) && !level.pushDeadCells[boxPos + offset])
                     {
-                        yield return (boxPos, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos + cameFromOffset);
+                        moves[count++] = (boxPos, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos + cameFromOffset);
                     }
                 }
             }
         }
 
+        return count;
     }
     
     // public int InsertPossiblePullMovesInto(MoveRanges moves, Move cameFrom)
@@ -108,9 +115,12 @@ public class State
 
     //     return moves.FinishAddRange();
     // }
-    public IEnumerable<Move> GetPossiblePullMoves(Move cameFrom)
+    /// <summary>Writes the possible pull moves into `moves` (at least MaxMoves long)</summary>
+    /// <returns>the number of moves written</returns>
+    public int GetPossiblePullMoves(Move cameFrom, Move[] moves)
     {
         reachable.CalculateReachableMap();
+        int count = 0;
 
         int cameFromOffset = 0;
         int cameFromBoxPos = 0;
@@ -138,11 +148,13 @@ public class State
                     }
                     if (!reachable.Blocked(boxPos - 2 * offset) && !level.pullDeadCells[boxPos - offset])
                     {
-                        yield return (boxPos - offset, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos);
+                        moves[count++] = (boxPos - offset, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos);
                     }
                 }
             }
         }
+
+        return count;
     }
 
     /// <summary>

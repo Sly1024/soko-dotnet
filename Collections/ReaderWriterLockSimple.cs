@@ -40,6 +40,18 @@ public class ReaderWriterLockSimple
         }
     }
 
+    /// <summary>Like AcquireReadLock(), but returns false instead of waiting if a writer is waiting or active.</summary>
+    public bool TryAcquireReadLock()
+    {
+        Interlocked.Increment(ref _readers);
+        if (Volatile.Read(ref _writersWaiting) == 0) return true;
+        Interlocked.Decrement(ref _readers);
+        return false;
+    }
+
+    /// <summary>A writer is waiting for or holding the lock. Read-only, so waiting on this doesn't disturb the writer.</summary>
+    public bool IsWriterWaitingOrActive => Volatile.Read(ref _writersWaiting) != 0;
+
     public void ReleaseReadLock()
     {
         // simple decrement; readers should not go negative

@@ -359,6 +359,7 @@ public partial class Solver(Level level)
 
         readonly DynamicList<HashState> sourceAncestors = new(100);
         readonly DynamicList<HashState> targetAncestors = new(100);
+        readonly Move[] moves = new Move[fwdState.MaxMoves];   // reused for every expansion, no allocation
 
         public Move MoveStateInto2(State state, ulong targetZHash)
         {
@@ -381,15 +382,16 @@ public partial class Solver(Level level)
                 var lastMove = MoveStateInto2(fwdState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                var moves = fwdState.GetPossiblePushMoves(lastMove).ToArray();
+                int moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
                 fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
                 // Console.WriteLine("Processing state...");
                 // fullState.PrintTable();
 
-                foreach (Move move in moves)
+                for (int i = 0; i < moveCount; i++)
                 {
+                    Move move = moves[i];
                     bool applied = fwdState.ApplyPushMove(move);
                     Prof.Lap(Prof.T.ApplyMove, ref t0);
                     if (applied)
@@ -435,6 +437,7 @@ public partial class Solver(Level level)
     {
         readonly DynamicList<HashState> sourceAncestors = new(100);
         readonly DynamicList<HashState> targetAncestors = new(100);
+        readonly Move[] moves = new Move[bckStates[0].MaxMoves];   // reused for every expansion, no allocation
 
         public Move MoveStateInto2(State state, ulong targetZHash)
         {
@@ -458,13 +461,13 @@ public partial class Solver(Level level)
                 var lastMove = MoveStateInto2(bckState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                var moves = bckState.GetPossiblePullMoves(lastMove).ToArray();
+                int moveCount = bckState.GetPossiblePullMoves(lastMove, moves);
                 bckState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
-                foreach (Move m in moves)
+                for (int i = 0; i < moveCount; i++)
                 {
-                    var move = m;
+                    Move move = moves[i];
                     bool applied = bckState.ApplyPullMove(move);
                     Prof.Lap(Prof.T.ApplyMove, ref t0);
                     if (applied)

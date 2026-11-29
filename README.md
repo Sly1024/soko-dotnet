@@ -552,6 +552,62 @@ with the tables above):
 Over the whole of Phase 8, `orig_43` went from 1:38 - 2:18 to 0:41 - 1:01. The hot spots now: MoveStateInto (25%), 
 flood fill (21%), heuristic (17%), CompactHashTable (14%).
 
+### CompactHashTable: cooperative resize
+The profile showed a smaller, but annoying issue: when a visited table gets full (90% load factor), it doubles its size,
+and the resize was done by a single thread, while every other thread that wanted to insert just spun on the write lock.
+On `orig_43` there are 4-6 resizes, 2-4 seconds in total, and the last ones copy ~60M entries.
+
+The threads that are waiting anyway might as well help. The resize now works like this:
+1. Only one thread starts the resize (`resizeInProgress` flag, `CompareExchange`). Other threads that also hit the load 
+   factor limit just return and continue.
+2. It takes the write lock. That waits for the inserts already in progress, and blocks the new ones.
+3. It allocates the new table and publishes a `ResizeJob`. The old table is split into chunks of 64K slots.
+4. Every thread that tries to insert now (`AcquireReadLockOrHelpResize()`) doesn't spin, it *claims* a chunk with
+   `Interlocked.Increment(ref job.nextChunk)` and copies it. Each chunk index is handed out exactly once, so it doesn't 
+   matter how many threads show up to help (with no helpers the starting thread copies everything itself). When there are 
+   no chunks left, it waits until the resize is finished.
+5. The starting thread copies chunks as well, then waits until `chunksDone == totalChunks`, publishes the new table and 
+   releases the write lock.
+
+The single-threaded copy didn't have to care about thread safety, but now several threads write the new table at the 
+same time. Luckily we already have the per-slot "lock" from `TryAdd()`: CAS the key slot `0 -> LOCKED`, write the value, 
+publish the key. Every key of the old table is copied exactly once, so we don't have to worry about duplicates.
+
+Readers are not affected at all: nobody writes the old table during the resize, so they can keep reading it until the new
+table is published.
+
+A small but important detail: while a thread waits for the resize to finish, it must only *read* the lock state
+(`IsWriterWaitingOrActive`). If it kept trying to get the read lock (increment + decrement `_readers`), the resizer, which 
+is waiting for `_readers` to drop to zero, could be delayed again and again.
+
+#### One resize at a time
+During a resize both the old and the new table are in memory, and if the forward and the backward table happened to 
+resize at the same time, the memory peak would be even higher. Resizes are rare and take many milliseconds, so this is 
+a place where a plain `lock` on a static object (`CompactHashTableGlobal.ResizeLock`) is perfectly fine. (It's in a 
+non-generic class on purpose: a static field in `CompactHashTable<TValue>` would exist once per `TValue` type.)
+
+The order matters: the resizing thread takes **its own write lock first**, and only then the static lock. If it waited 
+for the static lock (or allocated the new table) without holding the write lock, the other threads would keep 
+inserting into the 90% full table, and it could fill up completely - and then the probing in `FindKeyOrEmpty()` never 
+finds an empty slot and loops forever. This is not just theory: an earlier version that let the table work while waiting 
+hung immediately in the stress test, where the tables start at 16 slots.
+
+#### Stress test
+A standalone stress test compiles the real `CompactHashTable.cs`. 12 threads each insert *all* the keys, each thread in 
+its own random order, into tables that start at 16 slots, so they resize ~20 times per round, with 1, 2 or 4 tables 
+growing at the same time. It checks that every key was accepted by exactly one `TryAdd()`, that every key is present 
+afterwards with its own value, and that a key is visible right after `TryAdd()` returned. Up to 360 resizes per run: 
+no errors.
+
+#### Result
+| Resize time                                   | Single-threaded | Cooperative |
+|-----------------------------------------------|----------------:|------------:|
+| Stress test (30M keys, 12 threads, 42 resizes) | 1.65 s         | **0.60 s**  |
+| `orig_43` (profiling build, 4-6 resizes)       | 2.0 - 4.0 s    | **1.28 s**  |
+
+The resize was only 2-3% of the total run time, so this is not a big win for the solving time, but the pauses are 
+~3x shorter. The memory peak during a resize is still the same: old + new table.
+
 
 
 ## Phase ? - Goal room packing
