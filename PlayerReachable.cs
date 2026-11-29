@@ -62,7 +62,9 @@ public class PlayerReachable
 
     public void CalculateReachableMap()
     {
+        Prof.Inc(Prof.C.ReachCalcCalls);
         if (valid) return;
+        Prof.Inc(Prof.C.ReachFills);
 
         // if currentReachable overflows
         if (++currentReachable >= MAX_REACHABLE)
@@ -110,28 +112,136 @@ public class PlayerReachable
 
     public void Invalidate() => valid = false;
 
-    public void ApplyPushMove(int boxPos, int newBoxPos, int offset) {
-        var ortho = (level.width+1) - Math.Abs(offset);
-        if (valid && (table[newBoxPos + ortho] >= BLOCKED && table[newBoxPos - ortho] >= BLOCKED || table[newBoxPos] != currentReachable) &&
-            (table[boxPos + ortho] >= currentReachable && table[boxPos - ortho] >= currentReachable))
+    /*
+     * Incremental update of the reachable table after a box move from A (boxPos) to B (newBoxPos).
+     * The same logic works for pushes and pulls, forwards and backwards.
+     *
+     * Closing (B becomes a box): this can split the player's area. It is safe (no split) if
+     *   - B was not reachable (it was in another room, nothing changes for the player's area), or
+     *   - B is a "leaf": besides A it has at most one free neighbour. Before the move A was a box, so B was entered
+     *     through that single neighbour, which is therefore connected to the player without going through B, or
+     *   - the ring test: all free neighbours of B are connected through the 8 cells around B.
+     * Otherwise we give up and do a full re-fill later (valid = false).
+     *
+     * Opening (A becomes free): if A is reachable (always for a push - the player stands there), its other neighbours
+     * may belong to a room that was closed before. Flood-filling from A with the current watermark only visits the
+     * cells that are not reachable yet, so it costs exactly the size of the newly opened room(s).
+     *
+     * playerPosition is the normalized (minimum index) position of the player's area, we keep that up-to-date as well.
+     */
+
+    // ring around a cell, clockwise from N; 4-neighbours are the even bits (N, E, S, W)
+    private int[] RingOffsets => ringOffsets ??= [-width, -width + 1, 1, width + 1, width, width - 1, -1, -width - 1];
+    private int[] ringOffsets;
+
+    // [8-bit free-pattern of the ring] = true if all free 4-neighbours are in ONE run of consecutive free ring cells
+    private static readonly bool[] ringConnected = BuildRingTable();
+
+    private static bool[] BuildRingTable()
+    {
+        var result = new bool[256];
+        for (int p = 0; p < 256; p++)
         {
-            if (boxPos < playerPosition) playerPosition = boxPos; else
-            if (playerPosition == newBoxPos) {
-                while (table[++playerPosition] != currentReachable) ;
+            if (p == 255) { result[p] = true; continue; }
+            // start right after a blocked cell so circular runs aren't split in two
+            int start = 0;
+            while (((p >> start) & 1) == 1) start++;
+            int runs = 0;
+            bool inRun = false, ok = true;
+            int runWithNeighbour = -1;
+            for (int k = 1; k <= 8; k++)
+            {
+                int i = (start + k) % 8;
+                bool free = ((p >> i) & 1) == 1;
+                if (free && !inRun) runs++;
+                inRun = free;
+                if (free && i % 2 == 0)
+                {
+                    if (runWithNeighbour == -1) runWithNeighbour = runs;
+                    else if (runWithNeighbour != runs) ok = false;
+                }
             }
+            result[p] = ok;
+        }
+        return result;
+    }
+
+    /// <summary>Placing a box on b keeps b's free neighbours connected through the 8 surrounding cells (a is free).</summary>
+    private bool RingConnected(int b)
+    {
+        var offs = RingOffsets;
+        int bits = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            if (table[b + offs[i]] < BLOCKED) bits |= 1 << i;
+        }
+        return ringConnected[bits];
+    }
+
+    /// <summary>b has at most one free neighbour other than a</summary>
+    private bool IsLeaf(int b, int a)
+    {
+        int free = 0;
+        if (b - 1 != a && table[b - 1] < BLOCKED) free++;
+        if (b + 1 != a && table[b + 1] < BLOCKED) free++;
+        if (b - width != a && table[b - width] < BLOCKED) free++;
+        if (b + width != a && table[b + width] < BLOCKED) free++;
+        return free <= 1;
+    }
+
+    /// <summary>
+    /// Call after the table cells of A and B are updated (B = BOX, A = currentReachable if reachable).
+    /// </summary>
+    /// <returns>true if the table is still valid</returns>
+    private bool UpdateIncrementally(int a, int b, bool bWasReachable, bool aReachable)
+    {
+        if (!valid) return false;
+
+        // closing
+        if (bWasReachable && !IsLeaf(b, a) && !RingConnected(b)) return false;
+
+        // opening
+        if (aReachable)
+        {
+            int minPos = a;
+            // a neighbour that is free, but not reachable => a closed room opens up (BOX/WALL are > currentReachable)
+            if (table[a - 1] < currentReachable || table[a + 1] < currentReachable ||
+                table[a - width] < currentReachable || table[a + width] < currentReachable)
+            {
+                minPos = filler.Fill(table, width, a, currentReachable);
+                Prof.Inc(Prof.C.ReachIncrementalFill);
+            }
+            if (minPos < playerPosition) playerPosition = minPos;
+        }
+
+        // the minimum cell got covered by the box, find the next one (there must be one: the player's cell)
+        if (playerPosition == b)
+        {
+            while (table[++playerPosition] != currentReachable) ;
+        }
+
+        return true;
+    }
+
+    public void ApplyPushMove(int boxPos, int newBoxPos, int offset) {
+        bool bWasReachable = table[newBoxPos] == currentReachable;
+        Prof.Inc(valid ? Prof.C.ReachWalkMoveValid : Prof.C.ReachWalkMoveInvalid);
+
+        table[newBoxPos] = BOX;
+        table[boxPos] = currentReachable;
+
+        if (UpdateIncrementally(boxPos, newBoxPos, bWasReachable, aReachable: true)) {
+            Prof.Inc(Prof.C.ReachWalkMoveKept);
         } else {
             valid = false;
             playerPosition = boxPos;
         }
-        table[newBoxPos] = BOX;
-        table[boxPos] = currentReachable;
-        // playerPosition = boxPos;
     }
 
     /// <summary>
     /// Reverts the step if failed (deadlock)
     /// </summary>
-    /// <returns>true if deadlocked</returns>        
+    /// <returns>true if deadlocked</returns>
     public bool ApplyPushMoveAndCheckDeadlock(int boxPos, int newBoxPos)
     {
         var oldReachable = table[newBoxPos];
@@ -149,16 +259,10 @@ public class PlayerReachable
             return true;
         }
 
-        var ortho = (level.width + 1) - Math.Abs(newBoxPos - boxPos);
-        if (valid && (table[newBoxPos + ortho] >= BLOCKED && table[newBoxPos - ortho] >= BLOCKED || oldReachable != currentReachable) &&
-            (table[boxPos + ortho] >= currentReachable && table[boxPos - ortho] >= currentReachable))
+        Prof.Inc(valid ? Prof.C.ReachChildMoveValid : Prof.C.ReachChildMoveInvalid);
+        if (UpdateIncrementally(boxPos, newBoxPos, oldReachable == currentReachable, aReachable: true))
         {
-            if (boxPos < playerPosition) playerPosition = boxPos;
-            else
-            if (playerPosition == newBoxPos)
-            {
-                while (table[++playerPosition] != currentReachable) ;
-            }
+            Prof.Inc(Prof.C.ReachChildMoveKept);
         }
         else
         {
@@ -169,34 +273,27 @@ public class PlayerReachable
         return false;
     }
 
-    public void ApplyPullMove(int boxPos, int newBoxPos, int offset) {
+    // A pull's box position (A) is reachable if any of its neighbours (except B, the new box position) is reachable
+    private int PullBoxPosReachable(int boxPos, int offset)
+    {
         var ortho = (level.width + 1) - Math.Abs(offset);
+        return (table[boxPos + offset] == currentReachable || table[boxPos + ortho] == currentReachable || table[boxPos - ortho] == currentReachable) ? currentReachable : 0;
+    }
 
-        var boxPosReachable = (table[boxPos+offset] == currentReachable || table[boxPos+ortho] == currentReachable || table[boxPos-ortho] == currentReachable) ? currentReachable : 0;
-
-        if (valid && (table[newBoxPos + ortho] >= BLOCKED && table[newBoxPos - ortho] >= BLOCKED) &&
-            ((boxPosReachable != currentReachable) || (
-                table[boxPos + ortho] >= currentReachable &&
-                table[boxPos - ortho] >= currentReachable &&
-                table[boxPos + offset] >= currentReachable
-            ))
-            )
-        {
-            if (newBoxPos - offset < playerPosition) playerPosition = newBoxPos - offset; else 
-            if (boxPosReachable == currentReachable && boxPos < playerPosition) playerPosition = boxPos; else 
-            if (playerPosition == newBoxPos) {
-                while (table[++playerPosition] != currentReachable) ;
-            }
-        } else {
-            valid = false;
-            playerPosition = newBoxPos - offset;
-        }
+    public void ApplyPullMove(int boxPos, int newBoxPos, int offset) {
+        var boxPosReachable = PullBoxPosReachable(boxPos, offset);
+        Prof.Inc(valid ? Prof.C.ReachWalkMoveValid : Prof.C.ReachWalkMoveInvalid);
 
         table[newBoxPos] = BOX;
         table[boxPos] = boxPosReachable;
 
-        // playerPosition = newBoxPos - offset;
-        // valid = false;
+        // B (newBoxPos) is where the player stood => it was reachable
+        if (UpdateIncrementally(boxPos, newBoxPos, bWasReachable: true, boxPosReachable == currentReachable)) {
+            Prof.Inc(Prof.C.ReachWalkMoveKept);
+        } else {
+            valid = false;
+            playerPosition = newBoxPos - offset;
+        }
     }
 
     public int _pullmoveCnt = 0;
@@ -204,9 +301,8 @@ public class PlayerReachable
 
     public bool ApplyPullMoveAndCheckDeadlock(int boxPos, int newBoxPos, int offset) {
         var oldReachable = table[newBoxPos];
-        var ortho = (level.width + 1) - Math.Abs(offset);
 
-        var boxPosReachable = (table[boxPos + offset] == currentReachable || table[boxPos + ortho] == currentReachable || table[boxPos - ortho] == currentReachable) ? currentReachable : 0;
+        var boxPosReachable = PullBoxPosReachable(boxPos, offset);
         table[newBoxPos] = BOX;
         table[boxPos] = boxPosReachable;
 
@@ -219,26 +315,13 @@ public class PlayerReachable
             return true;
         }
 
-        if (valid && (table[newBoxPos + ortho] >= BLOCKED && table[newBoxPos - ortho] >= BLOCKED) &&
-            ((boxPosReachable != currentReachable) || (
-                table[boxPos + ortho] >= currentReachable &&
-                table[boxPos - ortho] >= currentReachable &&
-                table[boxPos + offset] >= currentReachable
-            ))
-            )
-        {
-            if (newBoxPos - offset < playerPosition) playerPosition = newBoxPos - offset; else 
-            if (boxPosReachable == currentReachable && boxPos < playerPosition) playerPosition = boxPos; else 
-            if (playerPosition == newBoxPos) {
-                while (table[++playerPosition] != currentReachable) ;
-            }
+        Prof.Inc(valid ? Prof.C.ReachChildMoveValid : Prof.C.ReachChildMoveInvalid);
+        if (UpdateIncrementally(boxPos, newBoxPos, bWasReachable: true, boxPosReachable == currentReachable)) {
+            Prof.Inc(Prof.C.ReachChildMoveKept);
         } else {
             valid = false;
             playerPosition = newBoxPos - offset;
         }
-
-        // playerPosition = newBoxPos - offset;
-        // valid = false;
 
         return false;
     }

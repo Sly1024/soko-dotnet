@@ -28,6 +28,10 @@ public static class Prof
         HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks,
         QEnqReserveCasFail, QEnqCommitSpin, QDeqHeadCasFail, QResize, QEmptyBucketSkips,
         RwReadBackoff, RwWriteWaitSpins,
+        ReachCalcCalls, ReachFills, ReachFillCells,
+        ReachWalkMoveValid, ReachWalkMoveInvalid, ReachWalkMoveKept,
+        ReachChildMoveValid, ReachChildMoveInvalid, ReachChildMoveKept,
+        ReachIncrementalFill,
         COUNT
     }
 

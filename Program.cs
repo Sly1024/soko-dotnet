@@ -52,25 +52,48 @@ class Program
         watch = new Stopwatch();
         watch.Start();
 
+        Task solveTask;
         try
         {
-            Task.WhenAny([
-                solver.Solve().ContinueWith((_) => { finished = true; }),
-                PrintStats()
-            ]).Wait();
+            solveTask = solver.Solve();
         }
-        catch (AggregateException ae)
+        catch (Exception e)     // Solve() itself can throw during setup (e.g. no box-goal pairing)
         {
-            foreach (var e in ae.InnerExceptions)
-            {
-                Console.WriteLine(e.Message);
-            }
+            Console.WriteLine($"ERROR: {e.Message}");
+            Environment.ExitCode = 1;
+            return;
+        }
+
+        var errors = new List<Exception>();
+        try
+        {
+            var statsTask = PrintStats();
+
+            // returns when the solver finished (solution found or a solver thread failed) or the stats task failed (out of memory)
+            Task.WaitAny(solveTask, statsTask);
+            solver.RequestStop();   // no-op if the solver already finished, otherwise stops the solver threads
+            finished = true;
+
+            try { solveTask.Wait(); }
+            catch (AggregateException ae) { errors.AddRange(ae.Flatten().InnerExceptions); }
+
+            if (statsTask.IsFaulted) errors.AddRange(statsTask.Exception.Flatten().InnerExceptions);
+        }
+        catch (Exception e)
+        {
+            errors.Add(e);
         }
 
         watch.Stop();
         PrintCurrentStats();
         Console.WriteLine();
         Console.WriteLine("Time: " + watch.Elapsed);
+
+        foreach (var e in errors)
+        {
+            Console.WriteLine($"ERROR: {e}");
+        }
+        if (errors.Count > 0) Environment.ExitCode = 1;
 
         Prof.Report();
         solver.PrintSolution();
@@ -89,8 +112,8 @@ class Program
             await Task.Delay(500);
             PrintCurrentStats();
 
-            if (Process.GetCurrentProcess().WorkingSet64 > (8L << 30))
-            {    // 8GB
+            if (Process.GetCurrentProcess().WorkingSet64 > (12L << 30))
+            {    // 12GB
                 throw new OutOfMemoryException();
             }
         }
