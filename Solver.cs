@@ -70,6 +70,11 @@ public partial class Solver(Level level)
     // in order to guide the A* to pick states that move the same box 
     public static readonly int PunishNotSameBox = 2;
 
+    // The best child of an expansion is expanded next by the same thread (skipping the queue) if its priority is
+    // <= the lowest priority in the queue + HoldSlack. 0 keeps the A* order. Larger values make the search greedier:
+    // on orig_43, 2-3 gave ~8% more states/s, but the effect on the number of visited states was lost in the noise.
+    public static readonly int HoldSlack = 0;
+
     public Task Solve()
     {
         solutionIndicator = new SolutionIndicator();
@@ -361,6 +366,11 @@ public partial class Solver(Level level)
         readonly DynamicList<HashState> targetAncestors = new(100);
         readonly Move[] moves = new Move[fwdState.MaxMoves];   // reused for every expansion, no allocation
 
+        // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
+        // SolveForwardOneStep). Expanding it next only needs a 1-step MoveStateInto, and saves an Enqueue + Dequeue.
+        bool hasNext = false;
+        ToProcess next;
+
         public Move MoveStateInto2(State state, ulong targetZHash)
         {
             return MoveStateInto(state, targetZHash, forwardVisitedStates, false, sourceAncestors, targetAncestors) ?? (0, 0);
@@ -369,15 +379,29 @@ public partial class Solver(Level level)
         {
             long t0 = 0;
             Prof.Start(ref t0);
-            if (statesToProcess.Count > 0)
+            if (hasNext || statesToProcess.Count > 0)
             {
-                var toProcess = statesToProcess.Dequeue();
+                ToProcess toProcess;
+                if (hasNext)
+                {
+                    toProcess = next;
+                    hasNext = false;
+                }
+                else
+                {
+                    toProcess = statesToProcess.Dequeue();
+                }
                 var pushes = toProcess.distance + 1;
                 ulong stateZHash = toProcess.state;
 
                 if (stateZHash == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
                 Prof.Lap(Prof.T.Dequeue, ref t0);
                 Prof.Inc(Prof.C.Expansions);
+
+                // the best child so far, held back from the queue
+                bool holding = false;
+                ToProcess held = default;
+                int heldPriority = int.MaxValue;
 
                 var lastMove = MoveStateInto2(fwdState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
@@ -416,10 +440,21 @@ public partial class Solver(Level level)
                             Prof.Lap(Prof.T.Heuristic, ref t0);
                             if (pushDistance < HeuristicDistances.Unreachable)
                             {
-                                statesToProcess.Enqueue(
-                                    new ToProcess { state = newZHash, distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) },
-                                    pushDistance*2 + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox)
-                                );
+                                var item = new ToProcess { state = newZHash, distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) };
+                                int priority = pushDistance*2 + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+
+                                // hold back the best child, enqueue the rest
+                                if (priority < heldPriority)
+                                {
+                                    if (holding) statesToProcess.Enqueue(held, heldPriority);
+                                    held = item;
+                                    heldPriority = priority;
+                                    holding = true;
+                                }
+                                else
+                                {
+                                    statesToProcess.Enqueue(item, priority);
+                                }
                                 Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
@@ -427,6 +462,24 @@ public partial class Solver(Level level)
                         fwdState.UndoMoveRestoreReachable(move, pull: true);
                         Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
+                }
+
+                // Expand the best child next, if nothing better is waiting in the queue (lowestPriority is a hint, it can
+                // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
+                if (holding)
+                {
+                    if (heldPriority <= Volatile.Read(ref statesToProcess.lowestPriority) + HoldSlack || statesToProcess.Count == 0)
+                    {
+                        next = held;
+                        hasNext = true;
+                        Prof.Inc(Prof.C.ChildKept);
+                    }
+                    else
+                    {
+                        statesToProcess.Enqueue(held, heldPriority);
+                        Prof.Inc(Prof.C.ChildNotKept);
+                    }
+                    Prof.Lap(Prof.T.Enqueue, ref t0);
                 }
             }
             else Prof.Lap(Prof.T.Idle, ref t0);
@@ -439,6 +492,11 @@ public partial class Solver(Level level)
         readonly DynamicList<HashState> targetAncestors = new(100);
         readonly Move[] moves = new Move[bckStates[0].MaxMoves];   // reused for every expansion, no allocation
 
+        // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
+        // SolveReverseOneStep). Expanding it next only needs a 1-step MoveStateInto, and saves an Enqueue + Dequeue.
+        bool hasNext = false;
+        ToProcessBck next;
+
         public Move MoveStateInto2(State state, ulong targetZHash)
         {
             return MoveStateInto(state, targetZHash, backwardVisitedStates, true, sourceAncestors, targetAncestors) ?? (0, 0);
@@ -447,15 +505,29 @@ public partial class Solver(Level level)
         {
             long t0 = 0;
             Prof.Start(ref t0);
-            if (statesToProcessBck.Count > 0)
+            if (hasNext || statesToProcessBck.Count > 0)
             {
-                var toProcess = statesToProcessBck.Dequeue();
+                ToProcessBck toProcess;
+                if (hasNext)
+                {
+                    toProcess = next;
+                    hasNext = false;
+                }
+                else
+                {
+                    toProcess = statesToProcessBck.Dequeue();
+                }
                 var pulls = toProcess.distance + 1;
                 ulong stateZHash = toProcess.state;
 
                 if (stateZHash == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
                 Prof.Lap(Prof.T.Dequeue, ref t0);
                 Prof.Inc(Prof.C.Expansions);
+
+                // the best child so far, held back from the queue
+                bool holding = false;
+                ToProcessBck held = default;
+                int heldPriority = int.MaxValue;
 
                 var bckState = bckStates[toProcess.bckStateIdx];
                 var lastMove = MoveStateInto2(bckState, stateZHash);
@@ -492,16 +564,45 @@ public partial class Solver(Level level)
                             Prof.Lap(Prof.T.Heuristic, ref t0);
                             if (pullDistance < HeuristicDistances.Unreachable)
                             {
-                                statesToProcessBck.Enqueue(
-                                    new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) },
-                                    pullDistance*2 + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox)
-                                );
+                                var item = new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) };
+                                int priority = pullDistance*2 + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+
+                                // hold back the best child, enqueue the rest
+                                if (priority < heldPriority)
+                                {
+                                    if (holding) statesToProcessBck.Enqueue(held, heldPriority);
+                                    held = item;
+                                    heldPriority = priority;
+                                    holding = true;
+                                }
+                                else
+                                {
+                                    statesToProcessBck.Enqueue(item, priority);
+                                }
                                 Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
                         bckState.UndoMoveRestoreReachable(move, pull: false);
                         Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
+                }
+
+                // Expand the best child next, if nothing better is waiting in the queue (lowestPriority is a hint, it can
+                // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
+                if (holding)
+                {
+                    if (heldPriority <= Volatile.Read(ref statesToProcessBck.lowestPriority) + HoldSlack || statesToProcessBck.Count == 0)
+                    {
+                        next = held;
+                        hasNext = true;
+                        Prof.Inc(Prof.C.ChildKept);
+                    }
+                    else
+                    {
+                        statesToProcessBck.Enqueue(held, heldPriority);
+                        Prof.Inc(Prof.C.ChildNotKept);
+                    }
+                    Prof.Lap(Prof.T.Enqueue, ref t0);
                 }
             }
             else Prof.Lap(Prof.T.Idle, ref t0);
