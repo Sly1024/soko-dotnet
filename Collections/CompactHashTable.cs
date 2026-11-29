@@ -115,6 +115,7 @@ public class CompactHashTable<TValue>
                 // existingValue = default;
                 return true;
             }
+            soko.Prof.Inc(soko.Prof.C.HashTryAddSlotCasFail);
             Thread.SpinWait(1);
 
             // at this point, another thread might have inserted a key, so just retry with FindKeyOrEmpty()
@@ -149,6 +150,7 @@ public class CompactHashTable<TValue>
 
     private void Resize()
     {
+        long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         rwLock.AcquireWriteLock();
         // check if in the meantime another thread had done the resize
         if (count < sizeTimesLoadFactor)
@@ -172,6 +174,8 @@ public class CompactHashTable<TValue>
         sizeTimesLoadFactor = (int)(table2.keys.Length * loadFactor);
         Volatile.Write(ref table, table2);
         rwLock.ReleaseWriteLock();
+        soko.Prof.Inc(soko.Prof.C.HashResize);
+        soko.Prof.Inc(soko.Prof.C.HashResizeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - _t0);
     }
 
     /** static functions **/
@@ -184,14 +188,14 @@ public class CompactHashTable<TValue>
         return bits;
     }
 
-    public int _probe_count = 0;
-    public int _findKeyOrEmpty_count = 0;
+    // public int _probe_count = 0;
+    // public int _findKeyOrEmpty_count = 0;
 
 
     private int FindKeyOrEmpty(Table table, ulong key)
     {
         int table_len = table.keys.Length;
-        _findKeyOrEmpty_count++;
+        // _findKeyOrEmpty_count++;
 
         // Probe b1
         int b1bucketIdx = (int)(key & table.bucketMask);
@@ -200,12 +204,13 @@ public class CompactHashTable<TValue>
         {
             while (true)
             {
-                _probe_count++;
+                // _probe_count++;
                 ulong foundKey = Volatile.Read(ref table.keys[idx]);
 
                 if (foundKey == 0 || foundKey == key) return idx;
                 if (foundKey != LOCKED_STATE) break;
                 // Someone is inserting here —> spin 
+                soko.Prof.Inc(soko.Prof.C.HashLockedSpin);
                 Thread.SpinWait(1);
             }
             if (++idx >= table_len) idx = 0;
@@ -217,13 +222,14 @@ public class CompactHashTable<TValue>
         {
             while (true)
             {
-                _probe_count++;
+                // _probe_count++;
                 ulong foundKey = Volatile.Read(ref table.keys[idx]);
 
                 if (foundKey == 0 || foundKey == key) return idx;
                 if (foundKey != LOCKED_STATE) break;
 
                 // Someone is inserting here —> spin 
+                soko.Prof.Inc(soko.Prof.C.HashLockedSpin);
                 Thread.SpinWait(1);
             }
             if (++idx >= table_len) idx = 0;
@@ -232,7 +238,7 @@ public class CompactHashTable<TValue>
         idx = (b1bucketIdx ^ b2bucketIdx);
         while (true)
         {
-            _probe_count++;
+            // _probe_count++;
             ulong foundKey = Volatile.Read(ref table.keys[idx]);
 
             if (foundKey == 0 || foundKey == key) return idx;
@@ -240,6 +246,7 @@ public class CompactHashTable<TValue>
             if (foundKey == LOCKED_STATE)
             {
                 // Someone is inserting here —> spin 
+                soko.Prof.Inc(soko.Prof.C.HashLockedSpin);
                 Thread.SpinWait(1);
                 continue;
             }

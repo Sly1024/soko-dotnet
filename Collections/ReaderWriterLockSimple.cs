@@ -19,14 +19,25 @@ public class ReaderWriterLockSimple
     public void AcquireReadLock()
     {
         int spins = 0;
-        // if there are writers waiting OR an active writer, we spin.
-        while (Volatile.Read(ref _writersWaiting) != 0)
+        while (true)
         {
-            spins++;
-            if (spins < SPIN_BEFORE_YIELD) Thread.SpinWait(4 << (spins & 7));
-            else Thread.Yield();
+            // Announce ourselves FIRST, then check for writers. If we checked first and incremented after,
+            // a writer could slip in between (see _writersWaiting == 0, then the writer sees _readers == 0)
+            // and both the reader and the writer would be inside at the same time.
+            // Interlocked.Increment is a full fence, so the read below cannot be reordered before it.
+            Interlocked.Increment(ref _readers);
+            if (Volatile.Read(ref _writersWaiting) == 0) return;
+
+            // a writer is waiting or active: back off so it can drain the readers, then retry
+            Interlocked.Decrement(ref _readers);
+            soko.Prof.Inc(soko.Prof.C.RwReadBackoff);
+            while (Volatile.Read(ref _writersWaiting) != 0)
+            {
+                spins++;
+                if (spins < SPIN_BEFORE_YIELD) Thread.SpinWait(4 << (spins & 7));
+                else Thread.Yield();
+            }
         }
-        Interlocked.Increment(ref _readers);
     }
 
     public void ReleaseReadLock()
@@ -51,6 +62,7 @@ public class ReaderWriterLockSimple
                 while (Volatile.Read(ref _readers) != 0)
                 {
                     // spin until readers go away
+                    soko.Prof.Inc(soko.Prof.C.RwWriteWaitSpins);
                     spins++;
                     if (spins < SPIN_BEFORE_YIELD) Thread.SpinWait(4 << (spins & 7));
                     else Thread.Yield();

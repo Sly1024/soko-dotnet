@@ -60,6 +60,7 @@ public class ConcurrentExpandingQueue<T>
             if (Interlocked.CompareExchange(ref _tailReserved, tail + 1, tail) != tail)
             {
                 // lost race → spin + retry
+                soko.Prof.Inc(soko.Prof.C.QEnqReserveCasFail);
                 Thread.SpinWait(1);
                 continue;
             }
@@ -71,6 +72,7 @@ public class ConcurrentExpandingQueue<T>
             // commit
             while (Interlocked.CompareExchange(ref _tailCommitted, tail + 1, tail) != tail)
             {
+                soko.Prof.Inc(soko.Prof.C.QEnqCommitSpin);
                 Thread.SpinWait(1);
             }
             break;
@@ -92,15 +94,19 @@ public class ConcurrentExpandingQueue<T>
 
             if (head == tailCommitted) break;   // empty
 
+            // Read the item BEFORE claiming the slot: as soon as _head moves past it, an enqueuer may
+            // reuse (overwrite) that slot. While _head == head the slot is committed and can't be reused,
+            // and the successful CAS below proves nobody else took it in the meantime.
+            T candidate = _buffer[head & (_buffer.Length - 1)];
+
             if (Interlocked.CompareExchange(ref _head, head + 1, head) != head)
             {
+                soko.Prof.Inc(soko.Prof.C.QDeqHeadCasFail);
                 Thread.SpinWait(1);
                 continue;
             }
 
-            int idx = head & (_buffer.Length - 1);
-            item = _buffer[idx];
-            // _buffer[idx] = default!;
+            item = candidate;
             success = true;
             break;
         }
@@ -126,6 +132,7 @@ public class ConcurrentExpandingQueue<T>
             return;
         }
 
+        soko.Prof.Inc(soko.Prof.C.QResize);
         int newCapacity = _capacity * 2;
         var newBuffer = new T[newCapacity];
 

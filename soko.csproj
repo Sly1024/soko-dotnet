@@ -7,4 +7,9 @@
     <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
   </PropertyGroup>
 
+  <!-- dotnet build -c Release -p:Profile=true  => enables the Prof.* instrumentation -->
+  <PropertyGroup Condition="'$(Profile)' == 'true'">
+    <DefineConstants>$(DefineConstants);PROFILE</DefineConstants>
+  </PropertyGroup>
+
 </Project>

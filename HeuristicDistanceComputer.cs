@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using System.Numerics;
 using soko.Collections;
 
 namespace soko;
@@ -7,100 +7,101 @@ namespace soko;
 public class HeuristicDistanceComputer
 {
     private readonly int numBoxes;
-    public DynamicList<(int box, int goal, int dist)> distArr;
 
     public FastBitArray boxUsed;
     public FastBitArray goalUsed;
 
-    private class BoxGoalDistComparer : IComparer<(int box, int goal, int dist)>
-    {
-        public int Compare((int box, int goal, int dist) x, (int box, int goal, int dist) y)
-        {
-            return x.dist - y.dist;
-        }
-    }
-    private static readonly BoxGoalDistComparer bgdComparer = new BoxGoalDistComparer();
     private readonly Level level;
 
     public HeuristicDistanceComputer(Level level)
     {
         this.level = level;
         numBoxes = level.boxPositions.Length;
-        distArr = new DynamicList<(int box, int goal, int dist)>(numBoxes * numBoxes);
 
         boxUsed = new FastBitArray(numBoxes);
         goalUsed = new FastBitArray(numBoxes);
+
+        if (numBoxes > 0xFFFF) throw new ArgumentException("Too many boxes for the packed sort keys");
+        boxMask = new ulong[level.distances.MaskWords];
+        sortKeys = new long[numBoxes * numBoxes];
     }
+
+    // box positions as a bitmask over HeuristicDistances.CellIndex
+    private readonly ulong[] boxMask;
+
+    // packed (dist << 32 | box << 16 | goal) - sorting primitive longs is much faster than tuples with an IComparer
+    private readonly long[] sortKeys;
 
     public int GetHeuristicDistance(int[] boxPositions, PlayerReachable reachable, bool push)
     {
-        var w = level.width;
-
-        int numBoxesAdded = 0;
-        var distances = push ? level.distances.Pushes : level.distances.Pulls;
-
-        // int minRoom = reachable.CalculateRooms();
+        var hd = level.distances;
+        var cellIndex = hd.CellIndex;
+        var maskWords = hd.MaskWords;
+        var distances = push ? hd.Pushes : hd.Pulls;
+        var pathMasks = push ? hd.PushPathMasks : hd.PullPathMasks;
         var rTable = reachable.table;
+        var boxOnGoalFlag = push ? Cell.Goal : Cell.Box;
 
-        distArr.Clear();
+        // build the box bitmask
+        Array.Clear(boxMask);
+        foreach (var boxPos in boxPositions)
+        {
+            var bit = cellIndex[boxPos];
+            boxMask[bit >> 6] |= 1UL << (bit & 63);
+        }
+
+        int numKeys = 0;
+        int numBoxesAdded = 0;
+
         for (int boxIdx = 0; boxIdx < boxPositions.Length; boxIdx++)
         {
             int boxPos = boxPositions[boxIdx];
-            if (level.table[boxPos].has(push ? Cell.Goal : Cell.Box)) continue; // if box is on Goal, its distance = 0, skip
+            if (level.table[boxPos].has(boxOnGoalFlag)) continue; // if box is on Goal, its distance = 0, skip
+
+            var boxDistances = distances[boxPos];
+            var pairMaskStart = boxPos * numBoxes * maskWords;
 
             for (var goalIdx = 0; goalIdx < numBoxes; goalIdx++)
             {
-                int goalPos = level.goalPositions[goalIdx];
+                if (rTable[level.goalPositions[goalIdx]] == PlayerReachable.BOX) continue;   // goal has a box on it, skip
 
-                int goalRoom = rTable[goalPos];
-                if (goalRoom == PlayerReachable.BOX) continue;   // goal has a box on it, skip
+                var distance = boxDistances[goalIdx];
+                if (distance == HeuristicDistances.Unreachable) continue;    // unreachable goal, skip
 
-                // check the "optimal" path from the box to goal and if there's a box on it, just add 1
-                var currentPos = boxPos;
-                var currentDistance = distances[currentPos][goalIdx];
-                if (currentDistance == HeuristicDistances.Unreachable) continue;    // unreachable goal, skip
-
-                int distanceWithPenalty = currentDistance;
-
-                while (currentDistance > 0)
+                // +1 for each box on the "optimal" path from the box to the goal
+                var m = pairMaskStart + goalIdx * maskWords;
+                for (var i = 0; i < maskWords; i++)
                 {
-                    var nextPos = currentPos;
-                    if (distances[currentPos - 1] != null && distances[currentPos - 1][goalIdx] < currentDistance) currentDistance = distances[nextPos = currentPos - 1][goalIdx];
-                    if (distances[currentPos + 1] != null && distances[currentPos + 1][goalIdx] < currentDistance) currentDistance = distances[nextPos = currentPos + 1][goalIdx];
-                    if (distances[currentPos - w] != null && distances[currentPos - w][goalIdx] < currentDistance) currentDistance = distances[nextPos = currentPos - w][goalIdx];
-                    if (distances[currentPos + w] != null && distances[currentPos + w][goalIdx] < currentDistance) currentDistance = distances[nextPos = currentPos + w][goalIdx];
-
-                    if (currentPos == nextPos) throw new ArgumentException("HeuristicDistanceComputer error - no path found to goal");
-                    if (rTable[nextPos] == PlayerReachable.BOX) distanceWithPenalty++;
-                    currentPos = nextPos;
+                    distance += BitOperations.PopCount(pathMasks[m + i] & boxMask[i]);
                 }
 
-                distArr.Add((boxIdx, goalIdx, distanceWithPenalty));
+                sortKeys[numKeys++] = ((long)distance << 32) | ((long)boxIdx << 16) | (long)goalIdx;
             }
             numBoxesAdded++;
         }
-        Array.Sort(distArr.items, 0, distArr.idx, bgdComparer);
+        Array.Sort(sortKeys, 0, numKeys);
 
         boxUsed.Clear();
         goalUsed.Clear();
 
         int sumDistance = 0;
 
-        for (var i = 0; i < distArr.idx; i++)
+        for (var i = 0; i < numKeys; i++)
         {
-            var (box, goal, dist) = distArr.items[i];
+            var key = sortKeys[i];
+            int box = (int)(key >> 16) & 0xFFFF;
+            int goal = (int)key & 0xFFFF;
             if (!boxUsed[box] && !goalUsed[goal])
             {
                 boxUsed[box] = true;
                 goalUsed[goal] = true;
-                sumDistance += dist;
+                sumDistance += (int)(key >> 32);
                 if (--numBoxesAdded == 0) break;
             }
         }
 
         return sumDistance;
     }
-
 
     /** basic greedy algo **/
 
