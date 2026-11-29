@@ -610,9 +610,66 @@ no errors.
 The resize was only 2-3% of the total run time, so this is not a big win for the solving time, but the pauses are 
 ~3x shorter. The memory peak during a resize is still the same: old + new table.
 
+### Move generation without allocation
+`GetPossiblePushMoves()` / `GetPossiblePullMoves()` used to be iterators (`yield return`), always called with `.ToArray()`:
+an iterator object and an array for every expansion, which caused most of the ~750 gen-0 GCs per `orig_43` run. Now they
+write into a `Move[]` buffer owned by the solver thread and return the count: 7 GCs per run, move generation 22% faster.
+
+### Holding back the best child
+Every dequeued state has to be re-created with `MoveStateInto()` (walking the search tree, ~50 steps on average), which is
+the most expensive part of an expansion. But a child of the current state is just 1 step away. So the best child of an
+expansion is not put into the queue: if its priority is not worse than the queue's lowest priority, the same thread
+expands it next (1-step walk, no Enqueue/Dequeue). `HoldSlack` allows a bit worse children too, but that makes the search
+greedier, and the effect on the number of visited states was lost in the run-to-run noise, so it's 0. The gain is
+small (~3% more states/s): the best child is usually *worse* than the queue's best (a push that doesn't decrease `h`
+increases the priority).
+
+### Tunnels
+A tunnel cell has walls on both sides (perpendicular to the movement). If a box is pushed onto a tunnel cell (not a goal),
+and the next cell is a tunnel cell too, the only child of that state is pushing the same box further. Any position inside
+the tunnel is equivalent for the rest of the board: the box blocks the tunnel the same way wherever it is, and pushing it
+deeper only frees cells behind it. Two boxes can never be in the same tunnel (without goals in it): the player can never
+get between them, so they can only be pushed towards each other, and the freeze deadlock check catches them when they touch.
+We stop at the last tunnel cell (pushing the box out of the tunnel is a real choice), and on goals (the box might need to
+stay there). The backward search does the same with pulls (initial box positions instead of goals).
+
+The forced child is always "held back" (see above), so the search goes depth-first through the tunnel. The move generator
+gets the continuation as a filter, so only that one move is checked instead of generating all moves.
+`orig_3`: ~13M instead of ~18-19M visited states, 5.2-6.0s instead of 7.8-8.7s.
+
+A side note: the same-box detection (`isSameBoxAsBefore`, used for `PunishNotSameBox`) only works if the cell beyond the
+box was reachable before the push, so pushes along a corridor are punished as if the player switched boxes. That looks like
+a bug, but the "fixed" version is much slower on the bigger levels (`orig_3`: 6s vs. >90s), so `PunishNotSameBox` seems to
+be tuned with it. The fixed version is behind the `SOKO_NEW_SAMEBOX` environment variable.
+
+### Faster flood fill
+A benchmark on real boards (random push/pull walks with the solver's own `State`, all variants cross-checked) compared the
+current fill, an optimized version of it, the scanline fill (`Filler.Fill3`) and two bitboard fills (`ulong` per 64 cells,
+`R = (R | R<<1 | R>>1 | R<<w | R>>w) & free` until nothing changes):
+
+| Level        | Filler2 | Filler2Opt | Fill3 | Bitboard |
+|--------------|--------:|-----------:|------:|---------:|
+| orig_3       | 277 ns  | 153 ns     | 246 ns| **108 ns** |
+| orig_43      | 363 ns  | 219 ns     | 374 ns| **174 ns** |
+| orig_4       | 450 ns  | **242 ns** | 292 ns| 257 ns   |
+| maze 41x31   | 1700 ns | **938 ns** | 1321 ns | 3254 ns |
+| room 30x30   | 4816 ns | 2628 ns    | 2658 ns | **1292 ns** |
+
+The bitboard costs words x iterations (the longest walking distance), so it wins in open rooms and loses badly in mazes.
+The optimized stack fill is 1.6-2.4x faster everywhere: the stack is a plain `int[]` with the stack pointer in a local
+(register) instead of `DynamicList` (whose fields are read/written through memory on every `Add`/`Pop`, with a capacity
+check), and no bounds checks (each cell is pushed at most once, and the wall perimeter keeps the fill inside the table).
+In the solver: ~7-13% more states/s.
+
+### ContainsKey false positives
+`ContainsKey` did `keys[FindKeyOrEmpty(key)] != 0`. For a missing key the probe returns an empty slot, and another thread
+can insert a *different* key into that slot before the second read, so it reported a key that wasn't in the table. Rare
+(2-3 times in ~40M queries in a stress test), but the solver does hundreds of millions of these checks: once in a while it
+took a non-existent state as the meeting point of the forward and backward search, and `PrintSolution` looped forever
+(looking up key 0 matches any empty slot) until it ran out of memory. Fix: compare with the key.
 
 
-## Phase ? - Goal room packing
+## Phase 9 - Goal room packing
 
 ### Simple case: one goal room
 
@@ -646,3 +703,76 @@ Goal room of original level 1
 ### Multiple goal rooms
 * similar to the simple case, but solve each goal room separately
 * the "main" solve will have multiple choke points (sinks) and those will act as goal positions where we need to push boxes, but they have a capacity now.
+
+### Implementation (Claude)
+This implements the simple case, with one restriction: the choke point must be a **tunnel cell** (walls on both sides),
+so a box can only go straight through it into the room.
+
+#### Detecting the goal room (`GoalRoom.cs`)
+For every candidate cell C (not a wall, goal, initial box or the player), treat it as a wall and flood-fill from one goal.
+That's the room. C is valid if the room contains all goals, no initial box and not the player, and C is a tunnel cell
+along some direction d with C+d inside the room and C-d (the entry cell E) and C-2d (where the player pushes from) outside.
+The smallest valid room wins. `soko.exe level.sok --goal-room` draws the result. 5 of the test levels have one:
+```
+orig_2                     C = choke point, E = entry cell
+##############             . = goal, , = other room cell
+#..,,#     ###
+#..,,# $  $  #
+#..,,#$####  #
+#..,,CE@ ##  #
+#..,,# #  $ ##
+```
+Why a tunnel cell? A choke point with diagonal walls can have several push directions into the room, and then the two
+phases interact: the main phase delivers the box from one side, but the room plan may need a push from the other side,
+and the path there could be blocked by other boxes outside. With a tunnel cell there is exactly one way in, and after
+pushing a box onto C the player stands on E, exactly where the push into the room starts. (The very first version took
+the smallest room, and that was always one cell *inside* the room, next to the doorway.)
+
+#### Room phase (`GoalRoomPacking.PlanRoom`)
+A small, single-threaded A* over the room: the boxes are a bitmask over the room cells + C (at most 64 cells), plus the
+normalized player position. Moves: pushes inside the room, and *spawn*: a box appears at C, if C is free, the player can
+reach E and not all boxes are in yet. The player can only use the room, C and E. Heuristic: for each box not on a goal the
+pushes to the nearest goal, for each not-yet-spawned box the distance from C (+1). Dead cells and 2x2 freeze deadlocks are
+pruned. The result is a packing plan: for every box, the pushes between its spawn and the next spawn. It's cheap: 104 to
+7,375 states, up to 1.9M for the 20-goal room of `orig_4` (2 seconds).
+
+#### Main phase: the virtual corridor
+Instead of teaching the solver to make boxes disappear ("despawn"), the main level is built so that it's a plain Sokoban
+level: the room becomes walls, and behind C there is a straight, 1-wide **virtual corridor of N goal cells** (N = number
+of boxes), the table is padded if it doesn't fit. Every box has to be pushed through C into the corridor, which is
+exactly "push it onto C and it disappears", and the whole solver (bidirectional search, deadlocks, heuristic, tunnels)
+works unchanged:
+```
+####################
+############     ###
+############ $  $  #
+############$####  #
+#..........  @ ##  #      orig_2's main level
+############ #  $ ##
+############ ##$ $ #
+######### $  $ $ $ #
+#########    #     #
+####################
+```
+The corridor must not cross or touch the outside area; if it would, we fall back to the normal solver. The corridor
+cells are goals, but the tunnel rule still pushes boxes along it (`Level.sinkCorridor`): all its cells have to be filled,
+so a box that stops early would block the rest. That halved the main phase (`orig_3`: 1.07s -> 0.48s).
+
+#### Combining the solutions
+The main phase's pushes inside the virtual corridor are dropped, and after the k-th push onto C, the k-th segment of the
+room plan is inserted. Then the walking moves are computed by replaying the pushes on the real level, and the result is
+checked by the verifier. Why it's valid: after a box is pushed onto C the player is on E, where the room plan starts; the
+room plan only uses cells that are the same in the real level; the main phase never touches the room, and when it
+continues, C is free (the plan moves every box off C before the next spawn) and the player can walk out of the room (the
+next spawn requires E to be reachable). If any step fails, the normal solver runs instead (`--no-goal-room` forces that).
+
+#### Result
+| Level   | Goal room packing | Normal solver |
+|---------|------------------:|--------------:|
+| orig_1  | 0.08s             | 0.05s         |
+| orig_2  | 0.22s             | 0.22s         |
+| orig_3  | **0.48s**         | 5.5s          |
+| orig_17 | **0.97s**         | 3.2s          |
+| orig_4  | main phase not solved in 6.5 min | out of memory after 4 min |
+
+The room phase is never the problem. `orig_4` (20 boxes) is still out of reach: its main phase is simply hard.

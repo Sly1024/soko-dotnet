@@ -38,6 +38,6 @@ public class PerformanceCounter
     public static void Register(string counterName, Func<double> valueProvider)
     {
         var counter = new PerformanceCounter(valueProvider);
-        Counters.Add(counterName, counter);
+        Counters[counterName] = counter;     // a second solver run (e.g. goal room fallback) re-registers them
     }
 }

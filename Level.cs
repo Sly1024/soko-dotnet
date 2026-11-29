@@ -54,7 +54,18 @@ public class Level
         CountDeadCells();
         GenerateZobristBitstrings();
         DetectTunnels();
+        goalRoom = GoalRoom.Detect(this);
     }
+
+    /// <summary>The single goal room of the level, null if there is none (see GoalRoom)</summary>
+    public GoalRoom goalRoom;
+
+    /// <summary>
+    /// The virtual corridor of a goal room packing main level (null otherwise). Every box has to be pushed as deep into it as
+    /// possible (all its cells are goals and must be filled, a box stopping early would block the rest), so the tunnel rule
+    /// keeps pushing a box along it even though the cells are goals.
+    /// </summary>
+    public bool[] sinkCorridor;
 
     /*
      * Tunnel cells: a non-wall cell whose two neighbours perpendicular to the movement axis are walls.

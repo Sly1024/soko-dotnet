@@ -27,11 +27,13 @@ class Program
             return;
         }
 
-        solver = new Solver(level);
+        Console.WriteLine("Goal room: " + (level.goalRoom?.Describe(level) ?? "none"));
 
-        unsafe
+        // --goal-room: only show the detected goal room, don't solve
+        if (args.Contains("--goal-room"))
         {
-            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: 2x{Solver.NumSolverThreadsPerSide}");
+            if (level.goalRoom != null) Console.Write(level.goalRoom.Draw(level));
+            return;
         }
 
         Console.CancelKeyPress += (sender, e) =>
@@ -49,6 +51,38 @@ class Program
         };
 
 
+        // goal room packing: solve the room and the rest separately (falls back to the normal solver if it doesn't work)
+        if (level.goalRoom != null && !args.Contains("--no-goal-room"))
+        {
+            var totalWatch = Stopwatch.StartNew();
+            var solution = GoalRoomPacking.Solve(level, RunSolver);
+            if (solution != null)
+            {
+                int pushCount = solution.Count(char.IsUpper);
+                Console.WriteLine($"Goal room packing: {pushCount} pushes, {solution.Length - pushCount} moves, total time {totalWatch.Elapsed}");
+                Console.WriteLine(solution);
+                var error = SolutionVerifier.Verify(level, solution);
+                Console.WriteLine(error == null ? "OK" : $"WRONG: {error}");
+                if (error != null) Environment.ExitCode = 1;
+                return;
+            }
+            Console.WriteLine("Goal room packing failed, falling back to the normal solver");
+        }
+
+        RunSolver(level)?.PrintSolution();
+    }
+
+    /// <summary>Runs the solver on the level with the live stats, returns it (null if it couldn't even start).</summary>
+    static Solver RunSolver(Level level)
+    {
+        solver = new Solver(level);
+        finished = false;
+
+        unsafe
+        {
+            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: 2x{Solver.NumSolverThreadsPerSide}");
+        }
+
         watch = new Stopwatch();
         watch.Start();
 
@@ -61,7 +95,7 @@ class Program
         {
             Console.WriteLine($"ERROR: {e.Message}");
             Environment.ExitCode = 1;
-            return;
+            return null;
         }
 
         var errors = new List<Exception>();
@@ -96,7 +130,7 @@ class Program
         if (errors.Count > 0) Environment.ExitCode = 1;
 
         Prof.Report();
-        solver.PrintSolution();
+        return solver;
     }
 
     private static async Task PrintStats()

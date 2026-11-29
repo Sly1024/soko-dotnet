@@ -88,6 +88,9 @@ public partial class Solver(Level level)
 
     public Task Solve()
     {
+        // Level.DirOffset is static: make sure it belongs to this level (goal room packing creates other levels)
+        Level.DirOffset = [-1, 1, -level.width, level.width];
+
         solutionIndicator = new SolutionIndicator();
 
         forwardVisitedStates = new StateTable(8 << 20);    // 16M slots
@@ -286,10 +289,21 @@ public partial class Solver(Level level)
         return [..playerPositions];
     }
 
-    public void PrintSolution()
+    /// <summary>
+    /// The solution as a list of push moves in order (Move.BoxPos = the box's position before the push), null if there is none.
+    /// The backward steps are stored as pull moves, but they are replayed as pushes (see WriteReversedSolutionMoves).
+    /// </summary>
+    public List<Move> GetSolutionPushes()
     {
-        if (solutionIndicator.commonState == 0) return;
+        if (solutionIndicator.commonState == 0) return null;
+        var (forwardSteps, backwardSteps) = CollectSolutionSteps();
+        forwardSteps.Reverse();
+        return [.. forwardSteps.Select(s => s.move), .. backwardSteps.Select(s => s.move)];
+    }
 
+    // forwardSteps: from the common state back to the start (reversed order!), backwardSteps: from the common state to an end state
+    private (List<HashState> forwardSteps, List<HashState> backwardSteps) CollectSolutionSteps()
+    {
         var forwardSteps = new List<HashState>();
         var state = solutionIndicator.commonState;
 
@@ -313,6 +327,15 @@ public partial class Solver(Level level)
             backwardSteps.Add(fromState);
             state = fromState.zHash;
         }
+        return (forwardSteps, backwardSteps);
+    }
+
+    public void PrintSolution()
+    {
+        if (solutionIndicator.commonState == 0) return;
+
+        var (forwardSteps, backwardSteps) = CollectSolutionSteps();
+        var state = backwardSteps.Count > 0 ? backwardSteps[^1].zHash : solutionIndicator.commonState;
 
         var endIdx = endStateZs.IndexOf(state);
         var bckState = bckStates[endIdx];
@@ -429,7 +452,8 @@ public partial class Solver(Level level)
                     var lvl = fwdState.Level;
                     int dir = lastMove.Direction;
                     int b = lastMove.NewBoxPos;
-                    if (!lvl.table[b].has(Cell.Goal) && lvl.IsTunnel(b, dir) && lvl.IsTunnel(b + Level.DirOffset[dir], dir))
+                    if ((!lvl.table[b].has(Cell.Goal) || (lvl.sinkCorridor != null && lvl.sinkCorridor[b]))
+                        && lvl.IsTunnel(b, dir) && lvl.IsTunnel(b + Level.DirOffset[dir], dir))
                     {
                         moveCount = fwdState.GetPossiblePushMoves(lastMove, moves, onlyBoxPos: b, onlyDir: dir);
                         forced = moveCount > 0;
