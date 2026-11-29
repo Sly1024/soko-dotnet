@@ -64,7 +64,7 @@ public partial class Solver(Level level)
     public StatesToProcess statesToProcess;
     public StatesToProcessBck statesToProcessBck;
 
-    public static readonly int NumSolverThreadsPerSide = 1;  //(Environment.ProcessorCount-2) / 2;
+    public static readonly int NumSolverThreadsPerSide = 6;  //(Environment.ProcessorCount-2) / 2;
 
     // add this number to the already made steps if the box we're moving is not the same as the previous step
     // in order to guide the A* to pick states that move the same box 
@@ -286,6 +286,9 @@ public partial class Solver(Level level)
 
         Console.WriteLine(solution);
 
+        var error = SolutionVerifier.Verify(level, solution);
+        Console.WriteLine(error == null ? "OK" : $"WRONG: {error}");
+
     }
 
     private int WriteSolutionMoves(StringBuilder sb, List<HashState> steps)
@@ -300,7 +303,9 @@ public partial class Solver(Level level)
             sb.Append(fwdState.FindPlayerPath(playerPos, step.move));
             sb.Append(Move.PushCodeForDirection[step.move.Direction]);
             fwdState.ApplyPushMove(step.move);
-            playerPos = fwdState.reachable.playerPosition;
+            // after a push the player stands where the box was
+            // (reachable.playerPosition is the normalized/min position of the area, not the actual one)
+            playerPos = step.move.BoxPos;
         }
 
         return playerPos;

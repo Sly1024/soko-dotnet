@@ -3,6 +3,7 @@ using System.IO;
 using System;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace soko;
 
@@ -15,6 +16,17 @@ class Program
     static void Main(string[] args)
     {
         var level = Level.Parse(File.ReadAllText(args[0]));
+
+        // optional second argument: a .sol file => only verify it, don't run the solver
+        if (args.Length > 1 && Path.GetExtension(args[1]).Equals(".sol", StringComparison.OrdinalIgnoreCase))
+        {
+            var solution = string.Concat(File.ReadAllText(args[1]).Where(c => !char.IsWhiteSpace(c)));
+            var error = SolutionVerifier.Verify(level, solution);
+            Console.WriteLine(error == null ? "OK" : $"WRONG: {error}");
+            Environment.ExitCode = error == null ? 0 : 1;
+            return;
+        }
+
         solver = new Solver(level);
 
         unsafe

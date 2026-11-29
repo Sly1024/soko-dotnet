@@ -267,3 +267,10 @@ PS C:\Prog\dotnet\soko> .\bin\Release\net6.0\soko.exe .\levels\orig_17.sok
 PS C:\Prog\dotnet\soko> .\bin\Release\net6.0\soko.exe .\levels\orig_43.sok
  0:00:25.0 Mem/Alloc: 488 / 1760 MB, GC: 644/10/8 States: 1 / 1; 1 989 272 / 6 347 260                     Time: 00:00:25.1399124
 298 (0/298) pushes, 1578 moves
+
+.\levels\orig_43.sok                     
+Dead: 27 Free: 61
+move: 2, hashstate: 10, ptr: 8, ToProc: 12|16 threads: 2x6
+ 0:02:06.8 Mem: 5779 MB, GC: 1498/19/5 Active:   20.2M|  34.2M ( 287.4K| 253.1K/s) - Visited:   53.8M|  56.1M ( 473.5K| 376.2K/s) LP: 8|18 AvgProbe:    -0.5|   -1.2 MaxPrio: 336|217                
+Time: 00:02:06.8620429
+156 (F/B:84/72) pushes, 642 moves, deadlockrate: 0/84:0/72
