@@ -586,10 +586,12 @@ resize at the same time, the memory peak would be even higher. Resizes are rare 
 a place where a plain `lock` on a static object (`CompactHashTableGlobal.ResizeLock`) is perfectly fine. (It's in a 
 non-generic class on purpose: a static field in `CompactHashTable<TValue>` would exist once per `TValue` type.)
 
-The order matters: the resizing thread takes **its own write lock first**, and only then the static lock. If it waited 
-for the static lock (or allocated the new table) without holding the write lock, the other threads would keep 
-inserting into the 90% full table, and it could fill up completely - and then the probing in `FindKeyOrEmpty()` never 
-finds an empty slot and loops forever. This is not just theory: an earlier version that let the table work while waiting 
+The order matters: the resizing thread takes **its own write lock first**, and only then the static lock. The other 
+threads that reach the load factor limit don't block in `Resize()`: because of the `resizeInProgress` flag they return 
+immediately (that's what lets them help with the copy later, in `AcquireReadLockOrHelpResize()`). So if the resizing 
+thread waited for the static lock (or allocated the new table) without holding the write lock, the other threads would 
+keep inserting into the 90% full table, and it could fill up completely - and then the probing in `FindKeyOrEmpty()` 
+never finds an empty slot and loops forever. This is not just theory: an earlier version that let the table work while waiting 
 hung immediately in the stress test, where the tables start at 16 slots.
 
 #### Stress test
