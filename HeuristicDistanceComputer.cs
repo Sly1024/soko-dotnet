@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using System.Numerics;
 using soko.Collections;
 
 namespace soko;
@@ -7,91 +7,101 @@ namespace soko;
 public class HeuristicDistanceComputer
 {
     private readonly int numBoxes;
-    public DynamicList<(int box, int goal, int dist)> distArr;
 
     public FastBitArray boxUsed;
     public FastBitArray goalUsed;
 
-    private class BoxGoalDistComparer : IComparer<(int box, int goal, int dist)>
-    {
-        public int Compare((int box, int goal, int dist) x, (int box, int goal, int dist) y)
-        {
-            return x.dist - y.dist;
-        }
-    }
-    private static readonly BoxGoalDistComparer bgdComparer = new BoxGoalDistComparer();
     private readonly Level level;
 
     public HeuristicDistanceComputer(Level level)
     {
         this.level = level;
         numBoxes = level.boxPositions.Length;
-        distArr = new DynamicList<(int box, int goal, int dist)>(numBoxes * numBoxes);
 
         boxUsed = new FastBitArray(numBoxes);
         goalUsed = new FastBitArray(numBoxes);
+
+        if (numBoxes > 0xFFFF) throw new ArgumentException("Too many boxes for the packed sort keys");
+        boxMask = new ulong[level.distances.MaskWords];
+        sortKeys = new long[numBoxes * numBoxes];
     }
+
+    // box positions as a bitmask over HeuristicDistances.CellIndex
+    private readonly ulong[] boxMask;
+
+    // packed (dist << 32 | box << 16 | goal) - sorting primitive longs is much faster than tuples with an IComparer
+    private readonly long[] sortKeys;
 
     public int GetHeuristicDistance(int[] boxPositions, PlayerReachable reachable, bool push)
     {
-        var width = level.width;
-
-        int numBoxesAdded = 0;
-        var pushes = push ? level.distances.Pushes : level.distances.Pulls;
-
-        int minRoom = reachable.CalculateRooms();
+        var hd = level.distances;
+        var cellIndex = hd.CellIndex;
+        var maskWords = hd.MaskWords;
+        var distances = push ? hd.Pushes : hd.Pulls;
+        var pathMasks = push ? hd.PushPathMasks : hd.PullPathMasks;
         var rTable = reachable.table;
+        var boxOnGoalFlag = push ? Cell.Goal : Cell.Box;
 
-        distArr.Clear();
+        // build the box bitmask
+        Array.Clear(boxMask);
+        foreach (var boxPos in boxPositions)
+        {
+            var bit = cellIndex[boxPos];
+            boxMask[bit >> 6] |= 1UL << (bit & 63);
+        }
+
+        int numKeys = 0;
+        int numBoxesAdded = 0;
+
         for (int boxIdx = 0; boxIdx < boxPositions.Length; boxIdx++)
         {
             int boxPos = boxPositions[boxIdx];
-            if (level.table[boxPos].has(push ? Cell.Goal : Cell.Box)) continue; // if box is on Goal, its distance = 0, skip
+            if (level.table[boxPos].has(boxOnGoalFlag)) continue; // if box is on Goal, its distance = 0, skip
 
-            var distances = pushes[boxPos];
+            var boxDistances = distances[boxPos];
+            var pairMaskStart = boxPos * numBoxes * maskWords;
+
             for (var goalIdx = 0; goalIdx < numBoxes; goalIdx++)
             {
-                int goalPos = level.goalPositions[goalIdx];
+                if (rTable[level.goalPositions[goalIdx]] == PlayerReachable.BOX) continue;   // goal has a box on it, skip
 
-                int goalRoom = rTable[goalPos];
-                if (goalRoom < minRoom) continue; // goal is not reachable, probably a box is on it - possibly :]
+                var distance = boxDistances[goalIdx];
+                if (distance == HeuristicDistances.Unreachable) continue;    // unreachable goal, skip
 
-                // check if box is in the same room as goal
-                if (rTable[boxPos - 1] == goalRoom || rTable[boxPos + 1] == goalRoom
-                 || rTable[boxPos - width] == goalRoom || rTable[boxPos + width] == goalRoom)
+                // +1 for each box on the "optimal" path from the box to the goal
+                var m = pairMaskStart + goalIdx * maskWords;
+                for (var i = 0; i < maskWords; i++)
                 {
-                    distArr.Add((boxIdx, goalIdx, distances[goalIdx]));
+                    distance += BitOperations.PopCount(pathMasks[m + i] & boxMask[i]);
                 }
-                else
-                {
-                    // punish by 2x if not reachable
-                    distArr.Add((boxIdx, goalIdx, distances[goalIdx] * 2));
-                }
+
+                sortKeys[numKeys++] = ((long)distance << 32) | ((long)boxIdx << 16) | (long)goalIdx;
             }
             numBoxesAdded++;
         }
-        Array.Sort(distArr.items, 0, distArr.idx, bgdComparer);
+        Array.Sort(sortKeys, 0, numKeys);
 
         boxUsed.Clear();
         goalUsed.Clear();
 
         int sumDistance = 0;
 
-        for (var i = 0; i < distArr.idx; i++)
+        for (var i = 0; i < numKeys; i++)
         {
-            var (box, goal, dist) = distArr.items[i];
+            var key = sortKeys[i];
+            int box = (int)(key >> 16) & 0xFFFF;
+            int goal = (int)key & 0xFFFF;
             if (!boxUsed[box] && !goalUsed[goal])
             {
                 boxUsed[box] = true;
                 goalUsed[goal] = true;
-                sumDistance += dist;
+                sumDistance += (int)(key >> 32);
                 if (--numBoxesAdded == 0) break;
             }
         }
 
         return sumDistance;
     }
-
 
     /** basic greedy algo **/
 

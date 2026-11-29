@@ -304,7 +304,9 @@ How do I generate the multiple indexes? I realized that the Zobrist hash is alre
 
 The 64 bits in the Zobrist hash is plenty enough to get two sets of N bits. I can get maximum 2x32 bits, but 32 bits equals 4 billion buckets, so 4x8=32 billion entries. Each hash entry is 18 bytes, so it would require 32*18=576 GB memory to fill a hashtable and this is only half of it, because we have a forward and backward hashtable. We're good for now! 
 
-Ok, but that's only 2 independent indexes I can get from a 64 bit hash code, right? Yes, and since we need a way to continue probing if we don't find the key in the 2 buckets, I decided to use `index3 = index1 XOR index2` as the starting index for the final step, which is an unlimited linear probing. This algorithm results in **~4 probes** per key-lookup with **90% max load factor**!
+Ok, but that's only 2 independent indexes I can get from a 64 bit hash code, right? Yes, and since we need a way to continue probing if we don't find the key in the 2 buckets, I decided to use `index3 = index1 XOR index2` as the starting index for the final step, which is an unlimited linear probing. This algorithm results in **~4.5 probes** per key-lookup with **90% max load factor**!
+
+UPDATE: I realized that I don't need to divide the array into disjunct 8-key buckets, I can just use the N-bit bitstring as a starting index of a 8-key contiguous strip that I scan. This way there are no "buckets", the strips overlap, but there is less chance that the first index I check is occupied. Previously, the second slot of the bucket would only be filled if the first slot was taken, but now there is a chance that another hash points to that index directly. With this change, the probes per key-lookup **went down from 4.5 to 2.5** keeping the 90% max load factor.
 
 #### What about multi-thread access?
 I was keen on doing this without locking. At least not using the traditional `lock (obj) {...}` construct. I heavily rely on the `Interlocked` functions. 
@@ -364,3 +366,141 @@ OK, but we need to get to that state eventually, right? My dirty hack is to run 
 
 ### Multiple State objects
 The last thing we need to support multi-threading is clone the "full state" objects, because each thread will mutate its copy. The `State` class got a copy constructor so we can clone the starting and all the end states for each thread.
+
+
+## Phase 8 - Heuristic Distance Improvements (Claude)
+
+### Where does the time go?
+Before optimizing anything, we measured. Wall-clock time is a poor metric for this solver: with multiple threads 
+the search takes a different path on every run (`orig_43` took anywhere between 1:38 and 2:18 with the same executable).
+Instead, we look at *how the CPU time is split* between the parts of a state expansion, which is stable across runs.
+
+`Prof.cs` is a tiny per-thread profiler. Each thread accumulates `Stopwatch` ticks per section and counts events
+(CAS failures, spins, resizes) in its own arrays, so measuring doesn't add contention of its own. All methods are marked 
+`[Conditional("PROFILE")]`, so in a normal build the calls are removed by the compiler. To enable it:
+```
+dotnet build soko.csproj -c Release -p:Profile=true -o bin/prof
+```
+The result for `orig_43` (49M expansions, 322M child states, 12 threads) was a surprise:
+
+| Section                                 | Share of thread-time |
+|-----------------------------------------|---------------------:|
+| Heuristic distance                      | 41%                  |
+| MoveStateInto (walking the tree)        | 19%                  |
+| GetZHash (player reachability fill)     | 18%                  |
+| CompactHashTable TryAdd + ContainsKey   | 10.5%                |
+| Generating moves                        | 4.6%                 |
+| Priority queue Enqueue + Dequeue        | 3.5%                 |
+
+The concurrent collections are *not* the bottleneck, and the contention counters show that the lock-free design works:
+less than 0.05 CAS retries/spins per expansion. A `dotnet-trace` sampling profile of the normal build agreed, and also 
+showed that ~6.5% of the time was spent in `Array.Sort` inside the heuristic. So the heuristic is the place to start.
+
+### How the heuristic worked
+For every box that is not on a goal yet, and every goal that is still free:
+1. look up the precomputed push distance from the box to the goal (`HeuristicDistances.Pushes[boxPos][goalIdx]`)
+2. walk the "optimal" path from the box to the goal, cell by cell, following the decreasing distances, 
+   and add +1 for each cell that has a box on it (that box will have to be moved out of the way)
+3. add the `(box, goal, distance)` tuple to a list
+
+Then sort the list by distance and do the greedy matching (see Phase 6).
+
+With 9 boxes that's 81 box-goal pairs, each path is ~10-30 cells long and every step checks 4 neighbours in a jagged 
+`int[][]` array. That's a lot of work to do for *every single state*, but notice that the path itself only depends on the 
+(box position, goal) pair, which never changes during the search. Only the positions of the *other* boxes change.
+
+### Path masks
+So we precompute the paths once per level, as bitmasks. 
+
+First, every non-wall cell gets a compact index (`HeuristicDistances.CellIndex`), walls get -1. This keeps the masks short: 
+a level with 150 free cells needs only 3 `ulong`s (`MaskWords`) per mask, regardless of the table width.
+
+Then for every (box position, goal) pair we do the same walk as before (same tie-breaking order: left, right, up, down) 
+and set the bit of every cell we step on. The start cell (the box itself) is not included, the goal cell is. 
+```
+ board             path mask for box B -> goal G
+#######            #######
+#     #            #     #
+#B $  #     =>     #B*** #     * = bit set (the start cell B is not part of the path)
+#   G #            #   * #     G's cell is set as well
+#######            #######
+```
+In this example the box `$` is on the path, so `B -> G` costs its push distance (4) + 1.
+
+The masks are stored in one flat array: `PushPathMasks[(pos * numBoxes + goalIdx) * MaskWords + word]` (and the same for 
+pulls). For `orig_43` (19x11 cells, 9 boxes) that is less than 100 KB per direction, shared read-only by all threads.
+
+During the search, `GetHeuristicDistance()` first builds a bitmask of the current box positions (`boxMask`, 9 bits to set), 
+and then the penalty for a pair is just:
+```csharp
+for (var i = 0; i < maskWords; i++)
+    distance += BitOperations.PopCount(pathMasks[m + i] & boxMask[i]);
+```
+2-3 AND + POPCNT instructions instead of walking 20 cells with branches.
+
+### Sorting
+The old code sorted `(int box, int goal, int dist)` tuples with an `IComparer`, which means an interface call for every 
+comparison and no vectorized sort. Now each pair is packed into a single `long`:
+```
+key = dist << 32 | box << 16 | goal
+```
+Sorting a primitive `long[]` with `Array.Sort` is a lot faster, and the box and goal are unpacked from the low bits during 
+the greedy matching. (This limits us to 65535 boxes. We'll survive.)
+
+A side effect: the old comparer only compared `dist`, and `Array.Sort` is not stable, so pairs with equal distances came 
+out in an arbitrary order, and the greedy matching could choose a different pair, giving a different total. The packed 
+key breaks ties by box, then goal, so the heuristic is now deterministic.
+
+### Verification
+While developing, the old and the new implementation ran side by side on every call, on 8 levels (~14M calls):
+- every single (box, goal) distance + penalty was identical
+- the final totals differed in 1-11% of the calls, purely because of the tie order. With the old comparer changed to 
+  the same tie-break (dist, box, goal), the difference went to **zero**.
+
+### Result
+| `orig_43`                         | Before  | After       |
+|-----------------------------------|--------:|------------:|
+| Heuristic time per child state    | 1.48 µs | **0.41 µs** |
+| Heuristic share of thread-time    | 41%     | 16%         |
+| Total thread-time per expansion   | 23.7 µs | **16.2 µs** |
+| Wall time (normal build)          | 1:38 - 2:18 | 1:21 - 1:23 |
+
+The heuristic is ~3.6x faster and the whole expansion is ~32% cheaper. The new order of the hot spots: 
+GetZHash flood fill (26%), MoveStateInto (25%), heuristic (16%), CompactHashTable (13%).
+
+
+
+## Phase ? - Goal room packing
+
+### Simple case: one goal room
+
+* find a single "choke point" 
+  *  a cell that when blocked, it cuts off all goal positions from all initial_box_positions (unreachable)
+  * closest to the goal room: smallest goal room area
+  * should not be on a goal position!
+* find a "solution" to goal room packing using A* algorithm:
+  * cut off the goal room: put (imaginary) walls around the player position which is just behind the choke point
+```
+Goal room of original level 1
+   ###### 
+####  ..#  @ - player
+  W@C ..#  C - choke point
+# ##  ..#  W - added wall
+#########    
+```
+* _
+  * special GetPossibleMoves(): Spawning a box at the choke point can be a possible move if 
+    * the choke point and the cell ahead of it (relative to the player) are empty
+    * there are less than `numBoxes` boxes in the goalroom
+  * GetHeuristicDistance(): simpler than before - just add up the distances of each box to a goalposition, if the box is not spawned yet, then use the choke point as its location
+  * mark the move (step) that spawns a box with a special flag 
+
+* find a solution to the "main" part with A* algo:
+  * Each box now has to land on the choke point: GetHeuristicDistance() is simpler, add up the distances of each "existing" box to the choke point
+  * Once a box is pushed into the choke point, it is despawned - removed from the playing field, and we mark this step with a "despawn" flag
+* finally we combine the two solutions:
+  * (first box moves to choke point)(from choke point to final goal)(second box moves to choke point)(...)
+
+### Multiple goal rooms
+* similar to the simple case, but solve each goal room separately
+* the "main" solve will have multiple choke points (sinks) and those will act as goal positions where we need to push boxes, but they have a capacity now.

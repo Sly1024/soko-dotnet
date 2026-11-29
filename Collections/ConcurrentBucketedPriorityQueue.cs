@@ -5,7 +5,7 @@ namespace soko.Collections;
 
 public class ConcurrentBucketedPriorityQueue<T>
 {
-    private readonly ConcurrentAutoCreateList<ConcurrentExpandingQueue<T>> buckets;
+    public readonly ConcurrentAutoCreateList<ConcurrentExpandingQueue<T>> buckets;
     public int lowestPriority;
     private int count = 0;
 
@@ -40,6 +40,7 @@ public class ConcurrentBucketedPriorityQueue<T>
         {
             if (buckets[p].TryDequeue(out var result))
             {
+                soko.Prof.Inc(soko.Prof.C.QEmptyBucketSkips, p - initialLP);
                 Interlocked.Decrement(ref count);
 
                 // Update lowestPriority lazily 
@@ -57,7 +58,7 @@ public class ConcurrentBucketedPriorityQueue<T>
 
     public int Count => Volatile.Read(ref count);
 
-    public int lpd_counter = 0;
+    // public int lpd_counter = 0;
     private void LowestPriorityDetector()
     {
         while (true)
@@ -69,7 +70,7 @@ public class ConcurrentBucketedPriorityQueue<T>
                     // try to lower hint
                     int cur = Volatile.Read(ref lowestPriority);
                     if (cur > p) Interlocked.CompareExchange(ref lowestPriority, p, cur);
-                    lpd_counter++;
+                    // lpd_counter++;
                     break;
                 }
             }

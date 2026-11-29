@@ -3,6 +3,7 @@ using System.IO;
 using System;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace soko;
 
@@ -15,6 +16,17 @@ class Program
     static void Main(string[] args)
     {
         var level = Level.Parse(File.ReadAllText(args[0]));
+
+        // optional second argument: a .sol file => only verify it, don't run the solver
+        if (args.Length > 1 && Path.GetExtension(args[1]).Equals(".sol", StringComparison.OrdinalIgnoreCase))
+        {
+            var solution = string.Concat(File.ReadAllText(args[1]).Where(c => !char.IsWhiteSpace(c)));
+            var error = SolutionVerifier.Verify(level, solution);
+            Console.WriteLine(error == null ? "OK" : $"WRONG: {error}");
+            Environment.ExitCode = error == null ? 0 : 1;
+            return;
+        }
+
         solver = new Solver(level);
 
         unsafe
@@ -31,7 +43,7 @@ class Program
                 PerformanceCounter.Counters["bck_working_set"].Average,
                 PerformanceCounter.Counters["fwd_visited_set"].Average,
                 PerformanceCounter.Counters["bck_visited_set"].Average,
-                PerformanceCounter.Counters["fwd_visited_set"].Average+
+                PerformanceCounter.Counters["fwd_visited_set"].Average +
                 PerformanceCounter.Counters["bck_visited_set"].Average
             );
         };
@@ -60,6 +72,7 @@ class Program
         Console.WriteLine();
         Console.WriteLine("Time: " + watch.Elapsed);
 
+        Prof.Report();
         solver.PrintSolution();
     }
 
@@ -106,31 +119,27 @@ class Program
         var elapsed = watch.Elapsed.TotalSeconds;
         // Console.Write("\r {0:h\\:mm\\:ss\\.f} Mem/Accu: {1} / {2} MB, GC: {3}/{4}/{5} AStates: {6}|{7} - Visited: {8}|{9} - ARates: {10}|{11} - VRates: {12}|{13}                     ", /* BranchF: {6:0.00} */
 
-        Console.Write("\r {0:h\\:mm\\:ss\\.f} Mem/Accu: {1} / {2} MB, GC: {3}/{4}/{5} Active: {6}|{7} ({10}|{11}/s) - Visited: {8}|{9} ({12}|{13}/s)  LP: {14}|{15}                   ", /* BranchF: {6:0.00} */
-            watch.Elapsed,
-            Process.GetCurrentProcess().WorkingSet64 >> 20,
-            GC.GetTotalAllocatedBytes() >> 20,
-            GC.CollectionCount(0),
-            GC.CollectionCount(1),
-            GC.CollectionCount(2),
-            // States
-            Num(solver.statesToProcess.Count),
-            Num(solver.statesToProcessBck.Count),
-            Num(solver.forwardVisitedStates.Count),
-            Num(solver.backwardVisitedStates.Count),
-            // Rates
-            Num(PerformanceCounter.Counters["fwd_working_set"].Tick(elapsed)),
-            Num(PerformanceCounter.Counters["bck_working_set"].Tick(elapsed)),
-            Num(PerformanceCounter.Counters["fwd_visited_set"].Tick(elapsed)),
-            Num(PerformanceCounter.Counters["bck_visited_set"].Tick(elapsed)),
-            solver.statesToProcess.lpd_counter,
-            solver.statesToProcessBck.lpd_counter
-            // Num((double)solver.forwardVisitedStates._probe_count / solver.forwardVisitedStates._findKeyOrEmpty_count),
-            // Num((double)solver.backwardVisitedStates._probe_count / solver.backwardVisitedStates._findKeyOrEmpty_count)
-        // solver.movesBck.Count, solver.movesBck.items.Length, 
+        // Each line is a self-contained "label: value" segment - comment out any line to hide it.
+        // Rates call Tick() which must run every time to keep the counters correct, so compute them up front.
+        var fwdActiveRate = PerformanceCounter.Counters["fwd_working_set"].Tick(elapsed);
+        var bckActiveRate = PerformanceCounter.Counters["bck_working_set"].Tick(elapsed);
+        var fwdVisitedRate = PerformanceCounter.Counters["fwd_visited_set"].Tick(elapsed);
+        var bckVisitedRate = PerformanceCounter.Counters["bck_visited_set"].Tick(elapsed);
 
-        // solver.statesToProcessBck.GetTop3Count()
-        );
+        Console.Write("\r" + string.Concat(
+            $" {watch.Elapsed:h\\:mm\\:ss\\.f}",
+            $" Mem: {Process.GetCurrentProcess().WorkingSet64 >> 20} MB",
+            // $" Accu: {GC.GetTotalAllocatedBytes() >> 20} MB",
+            $" GC: {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)}",
+            $" Active: {Num(solver.statesToProcess.Count)}|{Num(solver.statesToProcessBck.Count)}",
+            $" ({Num(fwdActiveRate)}|{Num(bckActiveRate)}/s)",
+            $" - Visited: {Num(solver.forwardVisitedStates.Count)}|{Num(solver.backwardVisitedStates.Count)}",
+            $" ({Num(fwdVisitedRate)}|{Num(bckVisitedRate)}/s)",
+            // $" LP: {solver.statesToProcess.lpd_counter}|{solver.statesToProcessBck.lpd_counter}",
+            // $" AvgProbe: {Num((double)solver.forwardVisitedStates._probe_count / solver.forwardVisitedStates._findKeyOrEmpty_count)}|{Num((double)solver.backwardVisitedStates._probe_count / solver.backwardVisitedStates._findKeyOrEmpty_count)}",
+            $" MaxPrio: {solver.statesToProcess.buckets.Count}|{solver.statesToProcessBck.buckets.Count}",
+            "                "
+        ));
 
         // solver.forwardVisitedStates._probe_count = 0;
         // solver.forwardVisitedStates._findKeyOrEmpty_count = 0;

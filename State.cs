@@ -1,3 +1,4 @@
+using System;
 using System.Text;
 using System.Collections.Generic;
 using soko.Collections;
@@ -91,7 +92,7 @@ public class State
 
                     if (!reachable.Blocked(boxPos + offset) && !level.pushDeadCells[boxPos + offset])
                     {
-                        yield return (boxPos, dir, otherSideReachable: reachable[boxPos + offset]);
+                        yield return (boxPos, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos + cameFromOffset);
                     }
                 }
             }
@@ -137,7 +138,7 @@ public class State
                     }
                     if (!reachable.Blocked(boxPos - 2 * offset) && !level.pullDeadCells[boxPos - offset])
                     {
-                        yield return (boxPos - offset, dir, otherSideReachable: reachable[boxPos + offset]);
+                        yield return (boxPos - offset, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos);
                     }
                 }
             }
@@ -243,7 +244,14 @@ public class State
             else if (reachable.table[playerPos - 1] == dist) { playerPos--; sb.Append('l'); }
             else if (reachable.table[playerPos + width] == dist) { playerPos += width; sb.Append('d'); }
             else if (reachable.table[playerPos - width] == dist) { playerPos -= width; sb.Append('u'); }
+            else {
+                reachable.Invalidate();
+                throw new InvalidOperationException($"No player path from {playerPos} to {targetPos}");
+            }
         }
+
+        // the table now holds BFS distances instead of the reachable map, force recalculation
+        reachable.Invalidate();
         return sb.ToString();
     }
 

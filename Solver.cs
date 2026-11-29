@@ -64,7 +64,11 @@ public partial class Solver(Level level)
     public StatesToProcess statesToProcess;
     public StatesToProcessBck statesToProcessBck;
 
-    public static readonly int NumSolverThreadsPerSide = 3;  //(Environment.ProcessorCount-2) / 2;
+    public static readonly int NumSolverThreadsPerSide = 6;  //(Environment.ProcessorCount-2) / 2;
+
+    // add this number to the already made steps if the box we're moving is not the same as the previous step
+    // in order to guide the A* to pick states that move the same box 
+    public static readonly int PunishNotSameBox = 2;
 
     public Task Solve()
     {
@@ -199,6 +203,8 @@ public partial class Solver(Level level)
             }
         }
 
+        Prof.Inc(Prof.C.MoveStateIntoSteps, sourceAncestors.Count + targetAncestors.Count);
+
         // walk up the tree from the source to the common ancestor node
         for (var i = 0; i < sourceAncestors.Count; i++)
         {
@@ -211,7 +217,8 @@ public partial class Solver(Level level)
         }
 
         // last move
-        return targetAncestors.Count > 0 ? targetAncestors.items[0].move : null;
+        return targetAncestors.Count > 0 ? targetAncestors.items[0].move :
+                sourceAncestors.Count > 0 ? sourceAncestors.items[sourceAncestors.Count-1].move : null;
     }
 
 
@@ -281,6 +288,9 @@ public partial class Solver(Level level)
 
         Console.WriteLine(solution);
 
+        var error = SolutionVerifier.Verify(level, solution);
+        Console.WriteLine(error == null ? "OK" : $"WRONG: {error}");
+
     }
 
     private int WriteSolutionMoves(StringBuilder sb, List<HashState> steps)
@@ -295,7 +305,9 @@ public partial class Solver(Level level)
             sb.Append(fwdState.FindPlayerPath(playerPos, step.move));
             sb.Append(Move.PushCodeForDirection[step.move.Direction]);
             fwdState.ApplyPushMove(step.move);
-            playerPos = fwdState.reachable.playerPosition;
+            // after a push the player stands where the box was
+            // (reachable.playerPosition is the normalized/min position of the area, not the actual one)
+            playerPos = step.move.BoxPos;
         }
 
         return playerPos;
@@ -331,47 +343,67 @@ public partial class Solver(Level level)
         }
         public void SolveForwardOneStep()
         {
+            long t0 = 0;
+            Prof.Start(ref t0);
             if (statesToProcess.Count > 0)
             {
                 var toProcess = statesToProcess.Dequeue();
                 var pushes = toProcess.distance + 1;
                 ulong stateZHash = toProcess.state;
 
-                if (stateZHash == 0) return;
+                if (stateZHash == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
+                Prof.Lap(Prof.T.Dequeue, ref t0);
+                Prof.Inc(Prof.C.Expansions);
 
                 var lastMove = MoveStateInto2(fwdState, stateZHash);
+                Prof.Lap(Prof.T.MoveStateInto, ref t0);
+
+                var moves = fwdState.GetPossiblePushMoves(lastMove).ToArray();
+                Prof.Lap(Prof.T.GenMoves, ref t0);
 
                 // Console.WriteLine("Processing state...");
                 // fullState.PrintTable();
 
-                foreach (Move move in fwdState.GetPossiblePushMoves(lastMove).ToArray())
+                foreach (Move move in moves)
                 {
-                    if (fwdState.ApplyPushMove(move))
+                    bool applied = fwdState.ApplyPushMove(move);
+                    Prof.Lap(Prof.T.ApplyMove, ref t0);
+                    if (applied)
                     {
+                        Prof.Inc(Prof.C.Children);
                         var newZHash = fwdState.GetZHash();
+                        Prof.Lap(Prof.T.ZHash, ref t0);
 
-                        if (forwardVisitedStates.TryAdd(newZHash, (stateZHash, move)))
+                        bool added = forwardVisitedStates.TryAdd(newZHash, (stateZHash, move));
+                        Prof.Lap(Prof.T.VisitedTryAdd, ref t0);
+                        if (added)
                         {
-                            if (backwardVisitedStates.ContainsKey(newZHash))
+                            bool met = backwardVisitedStates.ContainsKey(newZHash);
+                            Prof.Lap(Prof.T.OtherContains, ref t0);
+                            if (met)
                             {
                                 Interlocked.CompareExchange(ref solution.commonState, newZHash, 0);
                                 return;
                             }
 
                             int pushDistance = fwdState.GetHeuristicPushDistance();
+                            Prof.Lap(Prof.T.Heuristic, ref t0);
                             if (pushDistance < HeuristicDistances.Unreachable)
                             {
                                 statesToProcess.Enqueue(
-                                    new ToProcess { state = newZHash, distance = pushes },
-                                    pushDistance + pushes
+                                    new ToProcess { state = newZHash, distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) },
+                                    pushDistance*2 + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox)
                                 );
+                                Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
                         // revert the move
                         fwdState.ApplyMove(move, pull: true);
+                        Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
                 }
             }
+            else Prof.Lap(Prof.T.Idle, ref t0);
         }
     }
 
@@ -386,45 +418,65 @@ public partial class Solver(Level level)
         }
         public void SolveReverseOneStep()
         {
+            long t0 = 0;
+            Prof.Start(ref t0);
             if (statesToProcessBck.Count > 0)
             {
                 var toProcess = statesToProcessBck.Dequeue();
                 var pulls = toProcess.distance + 1;
                 ulong stateZHash = toProcess.state;
 
-                if (stateZHash == 0) return;
+                if (stateZHash == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
+                Prof.Lap(Prof.T.Dequeue, ref t0);
+                Prof.Inc(Prof.C.Expansions);
 
                 var bckState = bckStates[toProcess.bckStateIdx];
                 var lastMove = MoveStateInto2(bckState, stateZHash);
+                Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                foreach (Move m in bckState.GetPossiblePullMoves(lastMove).ToArray())
+                var moves = bckState.GetPossiblePullMoves(lastMove).ToArray();
+                Prof.Lap(Prof.T.GenMoves, ref t0);
+
+                foreach (Move m in moves)
                 {
                     var move = m;
-                    if (bckState.ApplyPullMove(move))
+                    bool applied = bckState.ApplyPullMove(move);
+                    Prof.Lap(Prof.T.ApplyMove, ref t0);
+                    if (applied)
                     {
+                        Prof.Inc(Prof.C.Children);
                         var newZHash = bckState.GetZHash();
+                        Prof.Lap(Prof.T.ZHash, ref t0);
 
-                        move.BackwardStateBit = true;
-                        if (backwardVisitedStates.TryAdd(newZHash, (stateZHash, move)))
+                        // move.BackwardStateBit = true;
+                        bool added = backwardVisitedStates.TryAdd(newZHash, (stateZHash, move));
+                        Prof.Lap(Prof.T.VisitedTryAdd, ref t0);
+                        if (added)
                         {
-                            if (forwardVisitedStates.ContainsKey(newZHash))
+                            bool met = forwardVisitedStates.ContainsKey(newZHash);
+                            Prof.Lap(Prof.T.OtherContains, ref t0);
+                            if (met)
                             {
                                 Interlocked.CompareExchange(ref solution.commonState, newZHash, 0);
                                 return;
                             }
                             int pullDistance = bckState.GetHeuristicPullDistance();
+                            Prof.Lap(Prof.T.Heuristic, ref t0);
                             if (pullDistance < HeuristicDistances.Unreachable)
                             {
                                 statesToProcessBck.Enqueue(
-                                    new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls },
-                                    pullDistance + pulls
+                                    new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) },
+                                    pullDistance*2 + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox)
                                 );
+                                Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
                         bckState.ApplyMove(move, pull: false);
+                        Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
                 }
             }
+            else Prof.Lap(Prof.T.Idle, ref t0);
         }
     }
 
