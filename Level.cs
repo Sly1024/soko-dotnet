@@ -53,7 +53,35 @@ public class Level
         DetectDeadCells();  // needs HeuristicDistances.Pushes/Pulls
         CountDeadCells();
         GenerateZobristBitstrings();
+        DetectTunnels();
     }
+
+    /*
+     * Tunnel cells: a non-wall cell whose two neighbours perpendicular to the movement axis are walls.
+     * A box in a tunnel can only move along the tunnel, and any position inside the tunnel is equivalent for the rest
+     * of the board (it blocks the tunnel the same way), so once a box is pushed into a tunnel, we push it forward
+     * up to the last tunnel cell (see the comment at Solver.TunnelMacros).
+     */
+
+    // [pos] = tunnel cell for horizontal movement (the cells above and below are walls)
+    public bool[] hTunnel;
+    // [pos] = tunnel cell for vertical movement (the cells left and right are walls)
+    public bool[] vTunnel;
+
+    private void DetectTunnels()
+    {
+        hTunnel = new bool[table.Length];
+        vTunnel = new bool[table.Length];
+        for (var pos = width; pos < table.Length - width; pos++)
+        {
+            if (table[pos].has(Cell.Wall)) continue;
+            hTunnel[pos] = table[pos - width].has(Cell.Wall) && table[pos + width].has(Cell.Wall);
+            vTunnel[pos] = table[pos - 1].has(Cell.Wall) && table[pos + 1].has(Cell.Wall);
+        }
+    }
+
+    /// <summary>pos is a tunnel cell for movement in direction dir (0,1 = left/right, 2,3 = up/down)</summary>
+    public bool IsTunnel(int pos, int dir) => dir < 2 ? hTunnel[pos] : vTunnel[pos];
 
     private void CountDeadCells()
     {

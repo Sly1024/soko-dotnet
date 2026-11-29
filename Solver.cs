@@ -75,6 +75,17 @@ public partial class Solver(Level level)
     // on orig_43, 2-3 gave ~8% more states/s, but the effect on the number of visited states was lost in the noise.
     public static readonly int HoldSlack = 0;
 
+    /*
+     * Tunnels: if the last move put a box on a tunnel cell (walls on both sides, perpendicular to the movement), and the
+     * next cell in the same direction is a tunnel cell too, the only move worth considering is moving the same box
+     * further. Any position inside the tunnel is equivalent for the rest of the board (the box blocks the tunnel the same
+     * way), so we lose nothing, and it cuts all the other branches of this state. We stop at the last tunnel cell, and
+     * on a goal (forward) / initial box position (backward), because the box might need to stay there.
+     * If the continuation is not a possible move (e.g. dead cell ahead), the state is expanded normally.
+     */
+    // orig_3: ~30% fewer visited states.
+    public static readonly bool TunnelMacros = true;
+
     public Task Solve()
     {
         solutionIndicator = new SolutionIndicator();
@@ -406,7 +417,22 @@ public partial class Solver(Level level)
                 var lastMove = MoveStateInto2(fwdState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                int moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
+                // tunnel: only push the same box forward (see the comment at TunnelMacros)
+                bool forced = false;
+                int moveCount = 0;
+                if (TunnelMacros && lastMove.BoxPos != 0)   // (0, 0) = no last move (root)
+                {
+                    var lvl = fwdState.Level;
+                    int dir = lastMove.Direction;
+                    int b = lastMove.NewBoxPos;
+                    if (!lvl.table[b].has(Cell.Goal) && lvl.IsTunnel(b, dir) && lvl.IsTunnel(b + Level.DirOffset[dir], dir))
+                    {
+                        moveCount = fwdState.GetPossiblePushMoves(lastMove, moves, onlyBoxPos: b, onlyDir: dir);
+                        forced = moveCount > 0;
+                        Prof.Inc(forced ? Prof.C.TunnelForced : Prof.C.TunnelFallback);
+                    }
+                }
+                if (!forced) moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
                 fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
@@ -468,7 +494,7 @@ public partial class Solver(Level level)
                 // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
                 if (holding)
                 {
-                    if (heldPriority <= Volatile.Read(ref statesToProcess.lowestPriority) + HoldSlack || statesToProcess.Count == 0)
+                    if (forced || heldPriority <= Volatile.Read(ref statesToProcess.lowestPriority) + HoldSlack || statesToProcess.Count == 0)
                     {
                         next = held;
                         hasNext = true;
@@ -533,7 +559,23 @@ public partial class Solver(Level level)
                 var lastMove = MoveStateInto2(bckState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                int moveCount = bckState.GetPossiblePullMoves(lastMove, moves);
+                // tunnel: only pull the same box further (see the comment at TunnelMacros)
+                bool forced = false;
+                int moveCount = 0;
+                if (TunnelMacros && lastMove.BoxPos != 0)   // (0, 0) = no last move (root)
+                {
+                    var lvl = bckState.Level;
+                    int dir = lastMove.Direction;
+                    int b = lastMove.BoxPos;                  // a pull's BoxPos is the box's new (= current) position
+                    int next = b - Level.DirOffset[dir];      // the pull moves the box by -DirOffset[dir]
+                    if (!lvl.table[b].has(Cell.Box) && lvl.IsTunnel(b, dir) && lvl.IsTunnel(next, dir))
+                    {
+                        moveCount = bckState.GetPossiblePullMoves(lastMove, moves, onlyBoxPos: b, onlyDir: dir);
+                        forced = moveCount > 0;
+                        Prof.Inc(forced ? Prof.C.TunnelForced : Prof.C.TunnelFallback);
+                    }
+                }
+                if (!forced) moveCount = bckState.GetPossiblePullMoves(lastMove, moves);
                 bckState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
@@ -591,7 +633,7 @@ public partial class Solver(Level level)
                 // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
                 if (holding)
                 {
-                    if (heldPriority <= Volatile.Read(ref statesToProcessBck.lowestPriority) + HoldSlack || statesToProcessBck.Count == 0)
+                    if (forced || heldPriority <= Volatile.Read(ref statesToProcessBck.lowestPriority) + HoldSlack || statesToProcessBck.Count == 0)
                     {
                         next = held;
                         hasNext = true;
