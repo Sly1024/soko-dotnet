@@ -13,6 +13,7 @@ public class Filler2 {
 
         while (list.Count > 0) {
             var pos = list.Pop();
+            Prof.Inc(Prof.C.ReachFillCells);
             if (pos < startPos) startPos = pos;
             
             checkPosition(pos + 1);

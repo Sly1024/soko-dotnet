@@ -264,8 +264,30 @@ public class State
         return hdComputer.GetHeuristicDistance(boxPositions.list, reachable, false);
     }
 
-    public void CopyPrevReachable() {
+    /// <summary>
+    /// Saves the (valid) reachable table of the current state, so after trying a child move,
+    /// UndoMoveRestoreReachable() can restore it with a copy instead of an incremental update / full re-fill.
+    /// </summary>
+    public void SaveReachable() {
         reachable.CalculateReachableMap();
         prevReachable.CopyFrom(reachable);
+    }
+
+    /// <summary>
+    /// Undoes a move (same semantics as ApplyMove(move, pull)) that was applied on top of the state saved by SaveReachable(),
+    /// and restores the saved reachable table.
+    /// </summary>
+    public void UndoMoveRestoreReachable(Move move, bool pull)
+    {
+        var offset = Level.DirOffset[move.Direction];
+        var boxPos = move.BoxPos;
+        var newBoxPos = boxPos;
+
+        if (pull) boxPos += offset; else newBoxPos += offset;
+
+        boxPositions.Move(boxPos, newBoxPos);
+        boxZhash ^= level.boxZbits[boxPos] ^ level.boxZbits[newBoxPos];
+
+        reachable.CopyFrom(prevReachable);
     }
 }

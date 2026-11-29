@@ -143,9 +143,32 @@ public partial class Solver(Level level)
             bckSolvers[i] = new BackwardSolverThread([.. bckStates.Select(s => new State(s))], statesToProcessBck, forwardVisitedStates, backwardVisitedStates, solutionIndicator);
 
         return Task.WhenAll([
-            .. fwdSolvers.Select(solver => Task.Run(() => { while (solutionIndicator.commonState == 0) solver.SolveForwardOneStep(); })),
-            .. bckSolvers.Select(solver => Task.Run(() => { while (solutionIndicator.commonState == 0) solver.SolveReverseOneStep(); })),
+            .. fwdSolvers.Select(solver => RunSolverLoop(solver.SolveForwardOneStep)),
+            .. bckSolvers.Select(solver => RunSolverLoop(solver.SolveReverseOneStep)),
         ]);
+    }
+
+    // set when a solver thread fails (or from outside, e.g. out of memory): all solver threads stop
+    private volatile bool stopRequested = false;
+
+    public void RequestStop() => stopRequested = true;
+
+    private Task RunSolverLoop(Action step)
+    {
+        return Task.Run(() =>
+        {
+            try
+            {
+                while (solutionIndicator.commonState == 0 && !stopRequested) step();
+            }
+            catch
+            {
+                // without this, the other threads would keep running (forever if this side was needed to find the solution),
+                // and Task.WhenAll would only report the exception after all of them finished
+                stopRequested = true;
+                throw;
+            }
+        });
     }
 
 
@@ -359,6 +382,7 @@ public partial class Solver(Level level)
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
                 var moves = fwdState.GetPossiblePushMoves(lastMove).ToArray();
+                fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
                 // Console.WriteLine("Processing state...");
@@ -398,7 +422,7 @@ public partial class Solver(Level level)
                             }
                         }
                         // revert the move
-                        fwdState.ApplyMove(move, pull: true);
+                        fwdState.UndoMoveRestoreReachable(move, pull: true);
                         Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
                 }
@@ -435,6 +459,7 @@ public partial class Solver(Level level)
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
                 var moves = bckState.GetPossiblePullMoves(lastMove).ToArray();
+                bckState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
                 foreach (Move m in moves)
@@ -471,7 +496,7 @@ public partial class Solver(Level level)
                                 Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
-                        bckState.ApplyMove(move, pull: false);
+                        bckState.UndoMoveRestoreReachable(move, pull: false);
                         Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
                 }

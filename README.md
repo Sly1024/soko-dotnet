@@ -368,7 +368,7 @@ OK, but we need to get to that state eventually, right? My dirty hack is to run 
 The last thing we need to support multi-threading is clone the "full state" objects, because each thread will mutate its copy. The `State` class got a copy constructor so we can clone the starting and all the end states for each thread.
 
 
-## Phase 8 - Heuristic Distance Improvements (Claude)
+## Phase 8 - Heuristic Distance and Player Reachability Improvements (Claude)
 
 ### Where does the time go?
 Before optimizing anything, we measured. Wall-clock time is a poor metric for this solver: with multiple threads 
@@ -467,6 +467,90 @@ While developing, the old and the new implementation ran side by side on every c
 
 The heuristic is ~3.6x faster and the whole expansion is ~32% cheaper. The new order of the hot spots: 
 GetZHash flood fill (26%), MoveStateInto (25%), heuristic (16%), CompactHashTable (13%).
+
+### Player reachability
+Next on the list is the flood fill. A quick recap of how `PlayerReachable` works: the `table` holds `WALL` and `BOX` 
+markers, and every cell the player can reach holds the current *watermark* value (`currentReachable`). Instead of clearing 
+the table before every fill, the watermark is incremented, so all the old values automatically become "not reachable". 
+`CalculateReachableMap()` does the (lazy) full fill when the table is not `valid`, and it also computes `playerPosition`, 
+the *normalized* player position: the minimum cell index of the player's area. This goes into the Zobrist hash, so the 
+fill is needed for every new state.
+
+There was already some incremental logic in the push/pull functions: if the box moved inside a corridor in a way that 
+obviously didn't open or close anything, only the two changed cells were updated and the table stayed valid. In every 
+other case the table was invalidated, and the next lookup did a full fill. Counting what happens on `orig_43`:
+- **87%** of the reachability lookups needed a full fill, ~65 cells each
+- **64%** of the child moves started from an already invalid table, so no incremental rule could even be tried
+
+Why the second one? For every child we apply the move, compute the hash, then *undo* the move. The undo is a move as well,
+and it invalidated the table more often than not, so the next child started with an invalid table.
+
+#### Restoring the parent's table
+The parent's table is valid right after generating its moves (`GetPossiblePushMoves()` needs it). So we save a copy 
+(`State.SaveReachable()` into the - until now unused - `prevReachable`), and when undoing a child, 
+`State.UndoMoveRestoreReachable()` moves the box back and simply *copies* the saved table back with `PlayerReachable.CopyFrom()`.
+That's a ~200 int `Array.Copy` instead of an incremental update or a fill. It restores the watermark too, which is safe, 
+because the whole table is copied, there can't be any "newer" watermark values left in it.
+
+(It seems this idea was there before: a commented-out `//bckState.StorePrevReachable();` from 2021 saved the table, but never restored it.)
+
+Now every child starts from a valid table, so the incremental rules can be applied to every single child move.
+
+#### Incremental update
+A box move from cell **A** to cell **B** does two things to the player's area, and the same logic works for pushes and 
+pulls (forward and backward search). All four move functions now call the same `UpdateIncrementally()` after updating the 
+two cells.
+
+**Opening (A becomes free)** is the easy part. If A is reachable - always true for a push, the player stands there; for a 
+pull it's reachable if any neighbour other than B is - its other neighbours might belong to a room that was closed off 
+before. We flood-fill from A with the *current* watermark. The fill only enters cells that are not reachable yet, so it 
+costs exactly the size of the newly opened room(s), and nothing if no room opened. The watermark trick makes this 
+incremental for free.
+
+**Closing (B becomes a box)** is the hard part, because it can split the player's area in two. We can't know that without 
+a search, but there are cheap cases where we know it *doesn't*:
+1. B was not reachable (it was in another room) - nothing changes for the player
+2. B is a *leaf*: besides A, it has at most one free neighbour. Before the move A was a box, so the player must have 
+   reached B through that single neighbour, which is therefore connected to the player without B. This is the generalized
+   version of the old corridor rule.
+3. The *ring test*: look at the 8 cells around B. If all the free neighbours of B are in one continuous run of free cells
+   around the ring, they are still connected to each other without B, so removing B can't disconnect anything.
+```
+ ring of B:     . . .           . # .
+                A B .           A B #
+                . . #           # . #
+                one run         N and S only meet through B
+                -> safe         -> full fill (they might still be connected around a loop)
+```
+The ring test is a lookup in a precomputed 256-entry table (one bit per ring cell). If none of the 3 cases apply, we 
+fall back to the full fill, same as before.
+
+Finally `playerPosition` is kept up-to-date: the fill from A returns the minimum cell it visited, and if the box covered 
+the minimum cell, we scan forward to the next reachable one (there is always one: the player's cell).
+
+#### Verification
+Both changes were verified against the full fill while developing:
+- after every undo, the restored table was compared with a fresh full fill (8 levels)
+- after every incremental update that kept the table valid, the table was compared with a full fill started from the 
+  player's actual cell: same reachable cells, same `playerPosition`. 37M updates on `orig_3`, 169M on `orig_43` and 
+  18 other levels: **0 errors**. To make sure the check itself works, the opening fill was removed on purpose: it 
+  reported mismatches immediately.
+
+#### Result
+Measured with the profiling build on `orig_43` (the per-cell fill counter makes this build slower, compare the rows, not 
+with the tables above):
+
+|                                         | Before  | Restore parent | + Incremental rules |
+|-----------------------------------------|--------:|---------------:|--------------------:|
+| Child moves starting from invalid table | 64%     | 0%             | 0%                  |
+| Child moves that keep the table valid   | 10%     | 26%            | **48%**             |
+| Full fills per expansion                | 7.34    | 5.74           | **4.34**            |
+| Flood fill (GetZHash) per expansion     | 5.9 µs  | 5.0 µs         | **3.1 µs**          |
+| Thread-time per expansion               | 20.3 µs | 18.1 µs        | **14.8 µs**         |
+| Wall time (normal build)                | 1:21 - 1:23 | 1:01 - 1:05 | **0:41 - 1:01**    |
+
+Over the whole of Phase 8, `orig_43` went from 1:38 - 2:18 to 0:41 - 1:01. The hot spots now: MoveStateInto (25%), 
+flood fill (21%), heuristic (17%), CompactHashTable (14%).
 
 
 
