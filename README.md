@@ -858,3 +858,16 @@ With goal room packing + PI-corral pruning + the minimum matching, **`orig_4` is
 phase takes 2s, the main phase with 20 boxes the rest), 387 pushes. Every other test level is solved in at most 3.4s.
 
 `SOKO_HEURISTIC=greedy` selects the old greedy matching.
+
+### Heuristic weight
+The priority is `2 * h + g` (Phase 6). With the new heuristic the best weight depends on the level:
+
+| Level   | weight 1 | weight 2 | weight 3 | weight 4 |
+|---------|---------:|---------:|---------:|---------:|
+| orig_43 | **1.0-1.4s** | 2.9-3.6s | 4.1-4.9s | 8.1s |
+| orig_17 | 2.8s     | ~1s      | 0.77s    | **0.70s** |
+| orig_3  | 2.7s     | 0.37s    | 0.12s    | **0.07s** |
+| orig_2  | 11.8s    | 0.25s    | 0.12s    | **0.09s** |
+| orig_4  |          | **2:13** | out of memory | |
+
+There's no single best value, so it stays 2 (`Solver.HeuristicWeight`), which is the only one that solves `orig_4`.

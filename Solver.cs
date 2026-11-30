@@ -75,6 +75,10 @@ public partial class Solver(Level level)
     // on orig_43, 2-3 gave ~8% more states/s, but the effect on the number of visited states was lost in the noise.
     public static readonly int HoldSlack = 0;
 
+    // priority = HeuristicWeight * h + g. With the minimum matching heuristic, 1 is best for orig_43 (1s vs 3s), 3-4 for
+    // orig_2/orig_3/orig_17, but 3 is worse for orig_4 (out of memory vs. solved in 2:13). 2 is the best compromise.
+    public static readonly int HeuristicWeight = 2;
+
     /*
      * Tunnels: if the last move put a box on a tunnel cell (walls on both sides, perpendicular to the movement), and the
      * next cell in the same direction is a tunnel cell too, the only move worth considering is moving the same box
@@ -503,7 +507,7 @@ public partial class Solver(Level level)
                             if (pushDistance < HeuristicDistances.Unreachable)
                             {
                                 var item = new ToProcess { state = newZHash, distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) };
-                                int priority = pushDistance*2 + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+                                int priority = pushDistance*HeuristicWeight + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
 
                                 // hold back the best child, enqueue the rest
                                 if (priority < heldPriority)
@@ -643,7 +647,7 @@ public partial class Solver(Level level)
                             if (pullDistance < HeuristicDistances.Unreachable)
                             {
                                 var item = new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) };
-                                int priority = pullDistance*2 + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+                                int priority = pullDistance*HeuristicWeight + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
 
                                 // hold back the best child, enqueue the rest
                                 if (priority < heldPriority)
