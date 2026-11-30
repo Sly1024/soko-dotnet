@@ -871,3 +871,26 @@ The priority is `2 * h + g` (Phase 6). With the new heuristic the best weight de
 | orig_4  |          | **2:13** | out of memory | |
 
 There's no single best value, so it stays 2 (`Solver.HeuristicWeight`), which is the only one that solves `orig_4`.
+
+
+## Phase 12 - Deadlock detection (Claude)
+
+First, the cost of the existing checks: the freeze deadlock check (inside `ApplyMove`) is only ~4.6% of the solving time
+on `orig_43`, so making it faster (e.g. with a lookup table) wouldn't gain much. The better lever is detecting *more*
+deadlocks. Three of the wiki's deadlock types are covered now:
+* **Corral deadlocks**: PI-corral pruning finds them as a side effect (a PI-corral that needs work but has no legal inward
+  push), Phase 10.
+* **Bipartite deadlocks**: the minimum matching finds them (no perfect matching with finite costs), Phase 11.
+* **Deadlocks due to frozen boxes** (new): when a push freezes boxes on goals, the freeze check used to accept it. But
+  those boxes are walls from now on, and they can cut off another box from all remaining goals. So in that case a reverse
+  search from the free goals (with the frozen boxes as walls) finds the cells from which a box can still reach a goal,
+  and any other box outside them means deadlock. The backward search does the same with pulls and the initial box
+  positions. It only runs when a move freezes boxes on targets, so it costs nothing measurable - but it also fires rarely
+  (`orig_43`: ~500 times, most levels: never).
+
+Not done: closed diagonal deadlocks (mostly in checkerboard levels) and precomputed deadlock patterns.
+
+### Where things stand
+All test levels are solved and verified. `orig_43` takes ~3s (was ~1 minute before Phase 10), `orig_4` 1.5-2 minutes
+(was never solved). `orig_13` (16 boxes, a goal area with several entrances, so no goal room packing) is not solved in
+5 minutes.
