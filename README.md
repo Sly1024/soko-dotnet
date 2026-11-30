@@ -776,3 +776,55 @@ next spawn requires E to be reachable). If any step fails, the normal solver run
 | orig_4  | main phase not solved in 6.5 min | out of memory after 4 min |
 
 The room phase is never the problem. `orig_4` (20 boxes) is still out of reach: its main phase is simply hard.
+
+## Phase 10 - PI-Corral pruning (Claude)
+
+Based on the [Solver page of the Sokoban wiki](http://sokobano.de/wiki/index.php?title=Solver#PI-Corrals).
+
+### Definitions
+* **Corral**: an area the player can't reach, enclosed by boxes (and walls). The corral's boxes are the boxes next to the
+  area (on its barrier, or inside it).
+* **I-corral**: every push of a corral box that can be made from *outside* the corral goes *into* the corral. For this
+  check all other boxes are treated as absent: they could be pushed away later, so a push they currently block still counts.
+* **PI-corral**: an I-corral where the player can perform *all* legal inward pushes right now.
+
+### The pruning rule
+If a PI-corral still needs work (one of its boxes isn't on a goal, or there's an empty goal inside it), one of its boxes
+has to be pushed inwards sooner or later. Such a push can't change anything outside the corral: the player's access to
+the rest of the board doesn't shrink, so every push sequence outside is still possible afterwards. So we might as well
+do it now: **only the pushes of the corral's boxes are generated**. It preserves solvability (and push optimality).
+
+A nice side effect: if a PI-corral needs work but there is no legal inward push at all, it can never be solved - a
+*corral deadlock*, and the state gets no children.
+
+### Implementation (`PICorral.cs`)
+After the forward search generated the moves of a state (the reachable map is valid at that point):
+1. Find the corrals: connected components of the free cells the player can't reach.
+2. For each corral, check the pushes of its boxes in all 4 directions, skipping pushes from inside the corral (not a first
+   push), pushes with a wall or another corral box in the way, and pushes onto dead cells (illegal):
+   * an outward push (target outside the corral) means it's not an I-corral,
+   * an inward push whose player cell isn't reachable now (an outside box is in the way) means it's not a PI-corral,
+   * if the target or the player cell is in *another* corral, the two are merged (multi-room corral) and checked again.
+3. Of all PI-corrals that need work, take the one with the fewest boxes, and keep only the moves of its boxes.
+
+Treating a push as legal when it isn't (e.g. it would create a freeze deadlock) only makes the check stricter, so the
+simple dead cell test is enough for safety. The backward search (pulls) doesn't use it: there's no direct equivalent.
+
+### Result
+| Level   | Forward states with / without | Time with / without |
+|---------|------------------------------:|--------------------:|
+| orig_43 | **2.6M** / 54-62M             | **3.1-3.4s** / 52-60s |
+| orig_17 | **0.93M** / 3.3M              | **1.7s** / 3.5s     |
+| orig_3  | **4.5M** / 7.2M               | 5.1s / 5.6s         |
+| small03 | 5.5K / 8.3K                   | ~same               |
+
+`orig_43` - the level used for all the performance measurements so far - is now solved in ~3 seconds instead of a minute.
+`orig_4` is still out of reach (out of memory after 3.5 minutes, 260M states).
+
+### Other ideas from the wiki page
+* **Lower bound**: minimum perfect matching (Hungarian method, O(N^3)) instead of the greedy matching; it also detects
+  "bipartite deadlocks" (no perfect matching exists). Linear conflicts (+2 when two boxes block each other on the way to
+  their goals). Frozen boxes on goals can be treated as walls, the distances have to be recomputed then.
+* **Deadlocks**: closed diagonal deadlocks, bipartite deadlocks, deadlocks due to frozen boxes (a box frozen on a goal cuts
+  off another box from all goals), precomputed deadlock patterns.
+* **Temporary auxiliary pushes**, **parking**, **limited search**: not used here.

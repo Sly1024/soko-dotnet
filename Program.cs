@@ -75,6 +75,13 @@ class Program
     /// <summary>Runs the solver on the level with the live stats, returns it (null if it couldn't even start).</summary>
     static Solver RunSolver(Level level)
     {
+        // a previous run (goal room main phase) may still hold gigabytes of hash tables: release them first, otherwise the
+        // memory guard in PrintStats fires immediately
+        solver = null;
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+
         solver = new Solver(level);
         finished = false;
 

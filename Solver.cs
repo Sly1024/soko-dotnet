@@ -86,6 +86,9 @@ public partial class Solver(Level level)
     // orig_3: ~30% fewer visited states.
     public static readonly bool TunnelMacros = true;
 
+    // PI-corral pruning in the forward search (see PICorral.cs). orig_43: ~7M instead of ~110M visited states (3s vs 55s).
+    public static readonly bool PICorralPruning = true;
+
     public Task Solve()
     {
         // Level.DirOffset is static: make sure it belongs to this level (goal room packing creates other levels)
@@ -403,6 +406,7 @@ public partial class Solver(Level level)
         readonly DynamicList<HashState> sourceAncestors = new(100);
         readonly DynamicList<HashState> targetAncestors = new(100);
         readonly Move[] moves = new Move[fwdState.MaxMoves];   // reused for every expansion, no allocation
+        readonly PICorralPruner piCorral = new(fwdState.Level);
 
         // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
         // SolveForwardOneStep). Expanding it next only needs a 1-step MoveStateInto, and saves an Enqueue + Dequeue.
@@ -460,7 +464,11 @@ public partial class Solver(Level level)
                         Prof.Inc(forced ? Prof.C.TunnelForced : Prof.C.TunnelFallback);
                     }
                 }
-                if (!forced) moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
+                if (!forced)
+                {
+                    moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
+                    if (PICorralPruning) moveCount = piCorral.Prune(fwdState, moves, moveCount);
+                }
                 fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 

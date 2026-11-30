@@ -15,6 +15,8 @@ public class State(Level level, int[] initialBoxPositions, int initialPlayerPosi
 
     public PlayerReachable reachable = new(level, initialBoxPositions, initialPlayerPosition);
     public Level Level => level;
+    /// <summary>the current box positions (don't modify)</summary>
+    public int[] BoxList => boxPositions.list;
 
     // EXPERIMENT: isSameBoxAsBefore for pushes. The old detection only recognizes the same box if the cell beyond it
     // is reachable (IsBoxOtherSideReachable), otherwise the push gets PunishNotSameBox. That looks like a bug, but the
