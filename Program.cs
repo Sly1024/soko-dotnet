@@ -12,10 +12,12 @@ class Program
     static volatile bool finished = false;
     static Stopwatch watch;
     static Solver solver;
+    static bool deterministic = false;     // --deterministic: single-threaded, reproducible search (DeterministicSolver)
 
     static void Main(string[] args)
     {
         var level = Level.Parse(File.ReadAllText(args[0]));
+        deterministic = args.Contains("--deterministic");
 
         // optional second argument: a .sol file => only verify it, don't run the solver
         if (args.Length > 1 && Path.GetExtension(args[1]).Equals(".sol", StringComparison.OrdinalIgnoreCase))
@@ -82,12 +84,12 @@ class Program
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
 
-        solver = new Solver(level);
+        solver = deterministic ? new DeterministicSolver(level) : new Solver(level);
         finished = false;
 
         unsafe
         {
-            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: 2x{Solver.NumSolverThreadsPerSide}");
+            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}");
         }
 
         watch = new Stopwatch();
@@ -136,6 +138,11 @@ class Program
         }
         if (errors.Count > 0) Environment.ExitCode = 1;
 
+        if (solver is DeterministicSolver ds)
+        {
+            Console.WriteLine($"Deterministic: {ds.ForwardExpansions:N0} forward + {ds.BackwardExpansions:N0} backward = {ds.ForwardExpansions + ds.BackwardExpansions:N0} expansions, " +
+                $"visited {solver.forwardVisitedStates.Count:N0} + {solver.backwardVisitedStates.Count:N0}");
+        }
         Prof.Report();
         return solver;
     }

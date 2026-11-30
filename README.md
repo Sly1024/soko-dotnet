@@ -959,3 +959,34 @@ side of a bidirectional search can be counterproductive. It's implemented (`PICo
 A measurement note: Git Bash's `timeout` doesn't reliably kill the solver process on Windows - a timed-out run kept running
 in the background (with 8GB) and disturbed the following measurements. Long runs are now started from PowerShell with
 `WaitForExit(timeout)` + `Kill()`.
+
+
+## Phase 16 - Deterministic mode (Claude)
+
+The multi-threaded search is different on every run (`orig_43` visited anywhere from 70M to 250M states before Phase 10),
+so comparing two versions of the search needed many runs. All of that nondeterminism comes from the threads: which
+thread dequeues which state, whose `TryAdd` wins (and so which parent - and "last move" - is stored), a temporarily
+stale `lowestPriority`, and when the two frontiers happen to meet. Everything else is already deterministic: the Zobrist
+bitstrings use a fixed seed, the buckets are FIFO, the PI-corral detection scans the cells in order.
+
+`soko.exe level.sok --deterministic` uses `DeterministicSolver`, a subclass of `Solver`: one forward and one backward
+solver object, alternating one expansion each, in a single task. With one thread the concurrent collections behave like
+plain ones and `lowestPriority` is always exact, so the background thread that corrects it isn't started. The solver
+prints the number of expansions and visited states, which are now an exact metric: one run per version is enough.
+It also works for goal room packing (the main phase runs through the same solver).
+
+The only changes to `Solver`: `Solve()` is split into `Setup()` (tables, queues, start/end states, solver objects) and a
+virtual `Run()`; the thread counts and the `lowestPriority` detector are virtual properties; the solver thread classes are
+`protected` and count their expansions.
+
+| Level                     | expansions  | deterministic | normal (12 threads) |
+|---------------------------|------------:|--------------:|--------------------:|
+| orig_2                    | 37,605      | 0.43s         | 0.15s (goal room)   |
+| orig_3 (no goal room)     | 102,932     | 0.75s         | 0.4s                |
+| orig_17 (no goal room)    | 1,131,382   | 3.8s          | ~1s                 |
+| orig_17 (goal room)       | 201,196     | 0.81s         | 0.5s                |
+| orig_43                   | 6,102,179   | 45-50s        | ~3s                 |
+
+Two runs of each level gave exactly the same expansions, visited states and solution. A deterministic run is still just
+*one* sample of the search order (a change can win or lose by luck, e.g. an early tie), so for a decision look at several
+levels, not just one.
