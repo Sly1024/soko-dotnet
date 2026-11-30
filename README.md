@@ -954,6 +954,7 @@ side of a bidirectional search can be counterproductive. It's implemented (`PICo
   the parent's matching isn't stored, and computing it once per expansion costs about as much as the warm starts save
   (~1.7 heuristic calls per expansion).
 * **PI-corral allocation**: the merged-corral list is reused (gen-0 GCs per orig_43 run: 35 -> 3).
+* **Uneven thread split** (orig_13's backward search explores ~2x more states than the forward one): 9 forward + 3 backward threads ran out of memory after 3:06, 3 + 9 after 0:55. 6 + 6 stays.
 
 A measurement note: Git Bash's `timeout` doesn't reliably kill the solver process on Windows - a timed-out run kept running
 in the background (with 8GB) and disturbed the following measurements. Long runs are now started from PowerShell with
