@@ -92,6 +92,10 @@ public partial class Solver(Level level)
 
     // PI-corral pruning in the forward search (see PICorral.cs). orig_43: ~7M instead of ~110M visited states (3s vs 55s).
     public static readonly bool PICorralPruning = true;
+    // The backward search could drop predecessors from which the forward search (with PI-corral pruning) wouldn't push
+    // the box: valid, but those are exactly the states the forward search visits all the time, so the two searches meet
+    // later. orig_4: not solved in 400s (forward search 233M states) instead of 43s. Off.
+    public static readonly bool PICorralPruningBackward = false;
 
     public Task Solve()
     {
@@ -557,6 +561,7 @@ public partial class Solver(Level level)
         readonly DynamicList<HashState> sourceAncestors = new(100);
         readonly DynamicList<HashState> targetAncestors = new(100);
         readonly Move[] moves = new Move[bckStates[0].MaxMoves];   // reused for every expansion, no allocation
+        readonly PICorralPruner piCorral = new(bckStates[0].Level);
 
         // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
         // SolveReverseOneStep). Expanding it next only needs a 1-step MoveStateInto, and saves an Enqueue + Dequeue.
@@ -631,7 +636,10 @@ public partial class Solver(Level level)
                         Prof.Lap(Prof.T.ZHash, ref t0);
 
                         // move.BackwardStateBit = true;
-                        bool added = backwardVisitedStates.TryAdd(newZHash, (stateZHash, move));
+                        // the forward search wouldn't push this box from the new state (PI-corral): not needed as a predecessor
+                        bool allowed = !PICorralPruningBackward || piCorral.Allows(bckState, move.BoxPos);
+                        if (!allowed) Prof.Inc(Prof.C.PICorralBackwardPruned);
+                        bool added = allowed && backwardVisitedStates.TryAdd(newZHash, (stateZHash, move));
                         Prof.Lap(Prof.T.VisitedTryAdd, ref t0);
                         if (added)
                         {

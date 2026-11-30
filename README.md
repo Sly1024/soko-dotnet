@@ -919,3 +919,26 @@ states (random push and pull walks, every variant cross-checked against the Hung
   2.2-3.7x faster - the exact minimum matching is now as fast as the old greedy approximation.
 
 In the solver: `orig_43` 2.8s instead of 3.2s, `orig_4` **1:03** instead of 1:23-2:13.
+
+
+## Phase 14 - PI-corrals in the backward search? (Claude)
+
+In the pull game there's no direct PI-corral: from outside, a barrier box can only be pulled *outwards*, which does change
+the outside. But the backward search generates *predecessors*: a child S of the backward search is a state from which the
+push S -> T leads to the parent T. If S has a PI-corral that needs work and the pushed box isn't one of its boxes, the
+forward search would never use that edge, so the backward search doesn't need S either. That is valid: each direction stays
+complete on its own (every solvable state keeps a solution path with the allowed edges), and the start state is in the
+forward table from the beginning, so the two searches still meet.
+
+It drops a lot of predecessors (orig_17: 1.2M), but it doesn't help, and on `orig_4` it's a disaster:
+
+| Level   | with      | without   |
+|---------|----------:|----------:|
+| orig_43 | 2.8-3.2s  | 2.8-3.2s  |
+| orig_3  | 0.45-0.51s| 0.24-0.60s|
+| orig_4  | not solved in 400s (forward: 233M states) | **43s** |
+
+The dropped predecessors are exactly the states with PI-corrals - and the forward search visits those all the time (it gets
+there through other pushes). Every dropped state is a lost meeting point, so the frontiers meet much later. Pruning on one
+side of a bidirectional search can be counterproductive. It's implemented (`PICorralPruner.Allows`) but switched off
+(`Solver.PICorralPruningBackward`).

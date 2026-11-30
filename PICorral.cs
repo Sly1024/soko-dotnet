@@ -62,27 +62,7 @@ public class PICorralPruner
     public int Prune(State state, Move[] moves, int count)
     {
         if (count <= 1) return count;
-        var reachable = state.reachable;
-        var table = reachable.table;
-        var boxes = state.BoxList;
-
-        FindComponents(reachable, table);
-        if (numComps == 0) return count;
-
-        bestBoxes.Clear();
-        int bestSize = int.MaxValue;
-        for (int c = 0; c < numComps; c++)
-        {
-            if (Evaluate(c, reachable, table, boxes, out bool needsWork) && needsWork && corralBoxes.Count < bestSize)
-            {
-                bestSize = corralBoxes.Count;
-                bestBoxes.Clear();
-                bestBoxes.AddRange(corralBoxes);
-                if (bestSize == 1) { ClearCorralBoxes(); break; }
-            }
-            ClearCorralBoxes();
-        }
-        if (bestBoxes.Count == 0 || bestBoxes.Count == boxes.Length) return count;
+        if (!FindBestPICorral(state) || bestBoxes.Count == state.BoxList.Length) return count;
 
         foreach (var b in bestBoxes) isCorralBox[b] = true;
         int n = 0;
@@ -96,6 +76,44 @@ public class PICorralPruner
         Prof.Inc(Prof.C.PICorralPrunedMoves, count - n);
         if (n == 0) Prof.Inc(Prof.C.PICorralDeadlock);
         return n;
+    }
+
+    /// <summary>
+    /// For the backward search: would the forward search (with PI-corral pruning) generate a push of the box at boxPos
+    /// from this state? If not, the backward search doesn't need this state as a predecessor (see README Phase 14).
+    /// The reachable map of the state must be valid.
+    /// </summary>
+    public bool Allows(State state, int boxPos)
+    {
+        if (!FindBestPICorral(state)) return true;
+        foreach (var b in bestBoxes) if (b == boxPos) return true;
+        return false;
+    }
+
+    /// <summary>Finds the PI-corral that needs work with the fewest boxes, its boxes are in bestBoxes.</summary>
+    private bool FindBestPICorral(State state)
+    {
+        var reachable = state.reachable;
+        var table = reachable.table;
+        var boxes = state.BoxList;
+
+        bestBoxes.Clear();
+        FindComponents(reachable, table);
+        if (numComps == 0) return false;
+
+        int bestSize = int.MaxValue;
+        for (int c = 0; c < numComps; c++)
+        {
+            if (Evaluate(c, reachable, table, boxes, out bool needsWork) && needsWork && corralBoxes.Count < bestSize)
+            {
+                bestSize = corralBoxes.Count;
+                bestBoxes.Clear();
+                bestBoxes.AddRange(corralBoxes);
+                if (bestSize == 1) { ClearCorralBoxes(); break; }
+            }
+            ClearCorralBoxes();
+        }
+        return bestBoxes.Count > 0;
     }
 
     private void FindComponents(PlayerReachable reachable, int[] table)
