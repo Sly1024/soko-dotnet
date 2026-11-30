@@ -828,3 +828,33 @@ simple dead cell test is enough for safety. The backward search (pulls) doesn't 
 * **Deadlocks**: closed diagonal deadlocks, bipartite deadlocks, deadlocks due to frozen boxes (a box frozen on a goal cuts
   off another box from all goals), precomputed deadlock patterns.
 * **Temporary auxiliary pushes**, **parking**, **limited search**: not used here.
+
+
+## Phase 11 - Minimum matching lower bound (Claude)
+
+The heuristic matched boxes to goals greedily: sort all (box, goal) pairs by distance, take the shortest pair whose box
+and goal are both still free. The wiki's recommendation is a **minimum-cost perfect matching** (Hungarian method, O(n^3)):
+it finds the assignment of boxes to goals with the smallest total cost, which is a much better (and admissible) lower
+bound. The costs are the same as before: push distance + the number of boxes on the box's path to the goal (path masks,
+Phase 8). Only the boxes not on a target and the free targets take part, so the matrix is usually small.
+
+Two more things come for free:
+* **Bipartite deadlocks**: if there is no perfect matching with finite costs (every box may reach some goal, but not all
+  of them at the same time), the state is a deadlock and is pruned.
+* For the backward search (pulls) the targets are the *initial box positions* - the greedy version checked the goal
+  positions for "target already has a box", which is only right for the forward search.
+
+| Level   | Visited states, greedy | Hungarian | Time, greedy | Hungarian |
+|---------|-----------------------:|----------:|-------------:|----------:|
+| orig_3  | 10.5M                  | **0.5-1.1M** | 4.9-5.2s  | **0.39-0.46s** |
+| orig_17 | 2.0M                   | 1.2-1.5M  | 1.5s         | 0.94s     |
+| small03 | 12K                    | **2K**    | 0.05s        | 0.03s     |
+| orig_1  | 8-14K                  | 3K        | 0.05s        | 0.04s     |
+| orig_43 | 6.6M                   | 8.3M      | 3.2s         | 3.2-3.4s  |
+
+The solutions also got shorter on some levels (small03: 114-116 pushes instead of 134-136).
+
+With goal room packing + PI-corral pruning + the minimum matching, **`orig_4` is solved for the first time**: 2:13 (the room
+phase takes 2s, the main phase with 20 boxes the rest), 387 pushes. Every other test level is solved in at most 3.4s.
+
+`SOKO_HEURISTIC=greedy` selects the old greedy matching.
