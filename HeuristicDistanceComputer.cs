@@ -32,7 +32,7 @@ public class HeuristicDistanceComputer
     // packed (dist << 32 | box << 16 | goal) - sorting primitive longs is much faster than tuples with an IComparer
     private readonly long[] sortKeys;
 
-    // Minimum perfect matching (Hungarian method) instead of the greedy matching: a much better lower bound, e.g.
+    // Minimum perfect matching (LAPJV) instead of the greedy matching: a much better lower bound, e.g.
     // orig_3: ~0.5-1M instead of 10.5M visited states. SOKO_HEURISTIC=greedy selects the old greedy matching.
     public static readonly bool UseHungarian = Environment.GetEnvironmentVariable("SOKO_HEURISTIC") != "greedy";
 
@@ -44,10 +44,10 @@ public class HeuristicDistanceComputer
     // ---- minimum perfect matching (Hungarian method) ----
 
     private const int BigCost = 1 << 22;    // "unreachable" in the cost matrix
-    private int[,] cost;
-    private int[] hu, hv, hp, hway, hminv;
-    private bool[] hused;
-    private int[] rowBox, colTarget;
+    private int[] cost;                     // flat [row * stride + col], rows/cols 1-based (0 is used by the Hungarian method)
+    private int stride;
+    private int[] rowBox, colTarget, rowMinCol, colStamp;
+    private int colStampValue;
 
     /// <summary>
     /// The minimum-cost perfect matching between the boxes that are not on a target and the free targets
@@ -67,11 +67,11 @@ public class HeuristicDistanceComputer
 
         if (cost == null)
         {
-            int n1 = numBoxes + 1;
-            cost = new int[n1, n1];
-            hu = new int[n1]; hv = new int[n1]; hp = new int[n1]; hway = new int[n1]; hminv = new int[n1];
-            hused = new bool[n1];
-            rowBox = new int[n1]; colTarget = new int[n1];
+            stride = numBoxes + 1;
+            cost = new int[stride * stride];
+            jvRowsol = new int[stride]; jvColsol = new int[stride]; jvV = new int[stride]; jvFree = new int[stride]; jvMatches = new int[stride];
+            jvD = new int[stride]; jvPred = new int[stride]; jvCollist = new int[stride];
+            rowBox = new int[stride]; colTarget = new int[stride]; rowMinCol = new int[stride]; colStamp = new int[stride];
         }
 
         Array.Clear(boxMask);
@@ -87,57 +87,175 @@ public class HeuristicDistanceComputer
         if (n == 0) return 0;
         if (n != m) return GetGreedyDistance(boxPositions, reachable, push);     // shouldn't happen
 
+        // cost matrix, and each row's cheapest column
+        int sumRowMin = 0;
         for (int i = 1; i <= n; i++)
         {
             int boxPos = rowBox[i];
             var boxDistances = distances[boxPos];
             var pairMaskStart = boxPos * numBoxes * maskWords;
+            int rowBase = i * stride;
+            int min = BigCost, minCol = 0;
             for (int j = 1; j <= m; j++)
             {
                 int t = colTarget[j];
                 int d = boxDistances == null ? HeuristicDistances.Unreachable : boxDistances[t];
-                if (d >= HeuristicDistances.Unreachable) { cost[i, j] = BigCost; continue; }
+                if (d >= HeuristicDistances.Unreachable) { cost[rowBase + j] = BigCost; continue; }
                 var mk = pairMaskStart + t * maskWords;
                 for (var w = 0; w < maskWords; w++) d += BitOperations.PopCount(pathMasks[mk + w] & boxMask[w]);
-                cost[i, j] = d;
+                cost[rowBase + j] = d;
+                if (d < min) { min = d; minCol = j; }
             }
+            if (min >= BigCost) return HeuristicDistances.Unreachable;      // this box can't reach any free target
+            rowMinCol[i] = minCol;
+            sumRowMin += min;
         }
 
-        // Hungarian method, O(n^3) (potentials u, v; p[j] = row matched to column j)
-        for (int j = 0; j <= m; j++) { hv[j] = 0; hp[j] = 0; }
-        for (int i = 0; i <= n; i++) hu[i] = 0;
+        // Fast paths. The sum of the row minima is a lower bound of every perfect matching, so if every row's cheapest
+        // column is a different one, that assignment is optimal and we don't need the Hungarian method.
+        if (n == 1) { Prof.Inc(Prof.C.MatchingFastPath); return sumRowMin; }
+        if (++colStampValue == int.MaxValue) { Array.Clear(colStamp); colStampValue = 1; }
+        bool distinct = true;
         for (int i = 1; i <= n; i++)
         {
-            hp[0] = i;
-            int j0 = 0;
-            for (int j = 0; j <= m; j++) { hminv[j] = int.MaxValue; hused[j] = false; }
+            int col = rowMinCol[i];
+            if (colStamp[col] == colStampValue) { distinct = false; break; }
+            colStamp[col] = colStampValue;
+        }
+        if (distinct) { Prof.Inc(Prof.C.MatchingFastPath); return sumRowMin; }
+        Prof.Inc(Prof.C.MatchingFull);
+
+        return Lapjv(n);
+    }
+
+    private int[] jvRowsol, jvColsol, jvV, jvFree, jvMatches, jvD, jvPred, jvCollist;
+
+    // Jonker-Volgenant (LAPJV) on the n x n matrix at cost[(i+1) * stride + (j+1)], 0-based i, j.
+    // Column reduction, reduction transfer and two passes of augmenting row reduction assign most rows cheaply, only the
+    // remaining free rows need a shortest augmenting path. Same result as the Hungarian method, 2-4x faster here.
+    private int Lapjv(int n)
+    {
+        const int BIG = int.MaxValue / 4;
+        var c = cost; int sw = stride;
+        var rowsol = jvRowsol; var colsol = jvColsol; var v = jvV; var free = jvFree; var matches = jvMatches;
+        var d = jvD; var pred = jvPred; var collist = jvCollist;
+        int C(int i, int j) => c[(i + 1) * sw + j + 1];
+
+        for (int i = 0; i < n; i++) matches[i] = 0;
+        // column reduction
+        for (int j = n - 1; j >= 0; j--)
+        {
+            int min = C(0, j), imin = 0;
+            for (int i = 1; i < n; i++) if (C(i, j) < min) { min = C(i, j); imin = i; }
+            v[j] = min;
+            if (++matches[imin] == 1) { rowsol[imin] = j; colsol[j] = imin; }
+            else if (v[j] < v[rowsol[imin]]) { int j1 = rowsol[imin]; rowsol[imin] = j; colsol[j] = imin; colsol[j1] = -1; }
+            else colsol[j] = -1;
+        }
+        // reduction transfer
+        int numfree = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (matches[i] == 0) free[numfree++] = i;
+            else if (matches[i] == 1)
+            {
+                int j1 = rowsol[i], min = BIG;
+                for (int j = 0; j < n; j++) if (j != j1 && C(i, j) - v[j] < min) min = C(i, j) - v[j];
+                v[j1] -= min;
+            }
+        }
+        // augmenting row reduction (2 passes)
+        for (int loop = 0; loop < 2; loop++)
+        {
+            int k = 0, prvnumfree = numfree;
+            numfree = 0;
+            while (k < prvnumfree)
+            {
+                int i = free[k++];
+                int umin = C(i, 0) - v[0], j1 = 0, j2 = 0, usubmin = BIG;
+                for (int j = 1; j < n; j++)
+                {
+                    int h = C(i, j) - v[j];
+                    if (h < usubmin)
+                    {
+                        if (h >= umin) { usubmin = h; j2 = j; }
+                        else { usubmin = umin; umin = h; j2 = j1; j1 = j; }
+                    }
+                }
+                int i0 = colsol[j1];
+                if (umin < usubmin) v[j1] -= usubmin - umin;
+                else if (i0 >= 0) { j1 = j2; i0 = colsol[j2]; }
+                rowsol[i] = j1; colsol[j1] = i;
+                if (i0 >= 0)
+                {
+                    if (umin < usubmin) free[--k] = i0;
+                    else free[numfree++] = i0;
+                }
+            }
+        }
+        // augment the remaining free rows (shortest augmenting paths)
+        for (int f = 0; f < numfree; f++)
+        {
+            int freerow = free[f];
+            for (int j = 0; j < n; j++) { d[j] = C(freerow, j) - v[j]; pred[j] = freerow; collist[j] = j; }
+            int low = 0, up = 0, last = 0, endofpath = 0, min = 0;
+            bool unassignedfound = false;
             do
             {
-                hused[j0] = true;
-                int i0 = hp[j0], delta = int.MaxValue, j1 = 0;
-                for (int j = 1; j <= m; j++)
+                if (up == low)
                 {
-                    if (hused[j]) continue;
-                    int cur = cost[i0, j] - hu[i0] - hv[j];
-                    if (cur < hminv[j]) { hminv[j] = cur; hway[j] = j0; }
-                    if (hminv[j] < delta) { delta = hminv[j]; j1 = j; }
+                    last = low - 1;
+                    min = d[collist[up++]];
+                    for (int k = up; k < n; k++)
+                    {
+                        int j = collist[k], h = d[j];
+                        if (h <= min)
+                        {
+                            if (h < min) { up = low; min = h; }
+                            collist[k] = collist[up]; collist[up++] = j;
+                        }
+                    }
+                    for (int k = low; k < up; k++)
+                        if (colsol[collist[k]] < 0) { endofpath = collist[k]; unassignedfound = true; break; }
                 }
-                for (int j = 0; j <= m; j++)
+                if (!unassignedfound)
                 {
-                    if (hused[j]) { hu[hp[j]] += delta; hv[j] -= delta; }
-                    else hminv[j] -= delta;
+                    int j1 = collist[low++];
+                    int i = colsol[j1];
+                    int h = C(i, j1) - v[j1] - min;
+                    for (int k = up; k < n; k++)
+                    {
+                        int j = collist[k];
+                        int v2 = C(i, j) - v[j] - h;
+                        if (v2 < d[j])
+                        {
+                            pred[j] = i;
+                            if (v2 == min)
+                            {
+                                if (colsol[j] < 0) { endofpath = j; unassignedfound = true; break; }
+                                collist[k] = collist[up]; collist[up++] = j;
+                            }
+                            d[j] = v2;
+                        }
+                    }
                 }
-                j0 = j1;
-            } while (hp[j0] != 0);
-            do { int j1 = hway[j0]; hp[j0] = hp[j1]; j0 = j1; } while (j0 != 0);
+            } while (!unassignedfound);
+            for (int k = 0; k <= last; k++) { int j1 = collist[k]; v[j1] += d[j1] - min; }
+            int ii;
+            do
+            {
+                ii = pred[endofpath];
+                colsol[endofpath] = ii;
+                int j1 = endofpath; endofpath = rowsol[ii]; rowsol[ii] = j1;
+            } while (ii != freerow);
         }
 
         int total = 0;
-        for (int j = 1; j <= m; j++)
+        for (int i = 0; i < n; i++)
         {
-            int c = cost[hp[j], j];
-            if (c >= BigCost) return HeuristicDistances.Unreachable;    // bipartite deadlock
-            total += c;
+            int cc = C(i, rowsol[i]);
+            if (cc >= BigCost) return HeuristicDistances.Unreachable;
+            total += cc;
         }
         return total;
     }

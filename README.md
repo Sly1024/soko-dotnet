@@ -894,3 +894,28 @@ Not done: closed diagonal deadlocks (mostly in checkerboard levels) and precompu
 All test levels are solved and verified. `orig_43` takes ~3s (was ~1 minute before Phase 10), `orig_4` 1.5-2 minutes
 (was never solved). `orig_13` (16 boxes, a goal area with several entrances, so no goal room packing) is not solved in
 5 minutes.
+
+
+## Phase 13 - Faster minimum matching: LAPJV (Claude)
+
+After Phase 11 the heuristic was the biggest cost (28% of the time on `orig_43`, 46% on `orig_3`). A benchmark on real
+states (random push and pull walks, every variant cross-checked against the Hungarian method on all samples) split it up:
+
+| Level (boxes)   | Hungarian `int[,]` | flat array | build matrix only | warm start | **LAPJV** | greedy |
+|-----------------|------:|------:|-----:|------:|---------:|------:|
+| orig_43 (9)     | 2002  | 1929  | 383  | 1843  | **854**  | 1023  |
+| orig_3 (11)     | 2795  | 2607  | 438  | 2544  | **1164** | 1302  |
+| orig_13 (16)    | 6960  | 6156  | 931  | 6518  | **2461** | 4903  |
+| orig_4 (20)     | 14636 | 13046 | 1340 | 13466 | **3511** | 3867  |
+
+(ns per call)
+* A flat `int[]` instead of `int[,]` (2D arrays are bounds-checked in both dimensions): ~10%.
+* Building the cost matrix is only 15-25%, the matching itself is the expensive part.
+* A fast path (if every box's cheapest goal is a different one, that's the optimum) is correct, but almost never applies:
+  boxes tend to compete for the same goals.
+* Warm start (row minima as potentials, pre-assign rows to their cheapest free column) doesn't help either, for the same reason.
+* **Jonker-Volgenant (LAPJV)**: column reduction, reduction transfer and two passes of "augmenting row reduction" assign most
+  rows cheaply, and only the remaining free rows need a shortest augmenting path. Same results on every sample,
+  2.2-3.7x faster - the exact minimum matching is now as fast as the old greedy approximation.
+
+In the solver: `orig_43` 2.8s instead of 3.2s, `orig_4` **1:03** instead of 1:23-2:13.

@@ -25,7 +25,7 @@ public static class Prof
     public enum C
     {
         Expansions, Children, MoveStateIntoSteps, ChildKept, ChildNotKept,
-        TunnelForced, TunnelFallback, PICorralPruned, PICorralPrunedMoves, PICorralDeadlock, DeadlockFrozenCutOff,
+        TunnelForced, TunnelFallback, PICorralPruned, PICorralPrunedMoves, PICorralDeadlock, DeadlockFrozenCutOff, MatchingFastPath, MatchingFull,
         HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks, HashResizeHelped,
         QEnqReserveCasFail, QEnqCommitSpin, QDeqHeadCasFail, QResize, QEmptyBucketSkips,
         RwReadBackoff, RwWriteWaitSpins,
