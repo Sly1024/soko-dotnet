@@ -71,6 +71,7 @@ public class HeuristicDistanceComputer
             cost = new int[stride * stride];
             jvRowsol = new int[stride]; jvColsol = new int[stride]; jvV = new int[stride]; jvFree = new int[stride]; jvMatches = new int[stride];
             jvD = new int[stride]; jvPred = new int[stride]; jvCollist = new int[stride];
+            assignCol = new int[stride];
             rowBox = new int[stride]; colTarget = new int[stride]; rowMinCol = new int[stride]; colStamp = new int[stride];
         }
 
@@ -122,10 +123,83 @@ public class HeuristicDistanceComputer
             if (colStamp[col] == colStampValue) { distinct = false; break; }
             colStamp[col] = colStampValue;
         }
-        if (distinct) { Prof.Inc(Prof.C.MatchingFastPath); return sumRowMin; }
+        if (distinct)
+        {
+            Prof.Inc(Prof.C.MatchingFastPath);
+            return push && UseLinearConflicts ? sumRowMin + LinearConflicts(n, rowMinCol, distances) : sumRowMin;
+        }
         Prof.Inc(Prof.C.MatchingFull);
 
-        return Lapjv(n);
+        int result = Lapjv(n);
+        if (push && UseLinearConflicts && result < HeuristicDistances.Unreachable)
+        {
+            for (int i = 0; i < n; i++) assignCol[i + 1] = jvRowsol[i] + 1;
+            result += LinearConflicts(n, assignCol, distances);
+        }
+        return result;
+    }
+
+    // Linear conflicts (+2 for a pair of neighbouring boxes that must step aside), forward search only. Deterministic runs:
+    // orig_43 -23% expansions, orig_2 -30%, autosoko_15 -26%, reddit01 +83%, the rest ~unchanged. Normal mode: orig_43
+    // 1.4-2.0s instead of 2.9-3.5s. SOKO_NO_LINEAR_CONFLICTS turns them off.
+    public static readonly bool UseLinearConflicts = Environment.GetEnvironmentVariable("SOKO_NO_LINEAR_CONFLICTS") == null;
+
+    private int[] assignCol, rowAtPos, rowStampAt, usedStamp;
+    private int lcStamp;
+
+    /// <summary>
+    /// Linear conflicts (forward search only): two boxes that are neighbours along an axis can't be pushed along that axis
+    /// at all (towards each other is blocked, away needs the player on the other box), only perpendicular. If neither of
+    /// them has a perpendicular push that brings it 1 closer to its assigned goal, one of them has to step aside and come
+    /// back: at least 2 extra pushes. Each box is counted in at most one pair (3 in a row still cost only +2).
+    /// assign[row] = the column (1-based) the row is matched to.
+    /// </summary>
+    private int LinearConflicts(int n, int[] assign, int[][] distances)
+    {
+        int len = level.table.Length, w = level.width;
+        rowAtPos ??= new int[len];
+        rowStampAt ??= new int[len];
+        usedStamp ??= new int[numBoxes + 1];
+        if (++lcStamp == int.MaxValue) { Array.Clear(rowStampAt); Array.Clear(usedStamp); lcStamp = 1; }
+
+        for (int i = 1; i <= n; i++) { rowAtPos[rowBox[i]] = i; rowStampAt[rowBox[i]] = lcStamp; }
+
+        int penalty = 0;
+        for (int i = 1; i <= n; i++)
+        {
+            if (usedStamp[i] == lcStamp) continue;
+            int b = rowBox[i];
+            foreach (var axis in (ReadOnlySpan<int>)[1, w])
+            {
+                int nb = b + axis;
+                if (rowStampAt[nb] != lcStamp) continue;
+                int k = rowAtPos[nb];
+                if (usedStamp[k] == lcStamp) continue;
+                int perp = axis == 1 ? w : 1;
+                if (!CanImprove(b, colTarget[assign[i]], perp, distances) && !CanImprove(nb, colTarget[assign[k]], perp, distances))
+                {
+                    penalty += 2;
+                    usedStamp[i] = usedStamp[k] = lcStamp;
+                    Prof.Inc(Prof.C.LinearConflict);
+                    break;
+                }
+            }
+        }
+        return penalty;
+    }
+
+    // a push of the box perpendicular to the axis (either way) that has room and brings it 1 closer to the target
+    private bool CanImprove(int pos, int target, int perp, int[][] distances)
+    {
+        int d0 = distances[pos][target];
+        foreach (var step in (ReadOnlySpan<int>)[perp, -perp])
+        {
+            int to = pos + step, from = pos - step;
+            if (level.table[to].has(Cell.Wall) || level.table[from].has(Cell.Wall)) continue;
+            var dt = distances[to];
+            if (dt != null && dt[target] == d0 - 1) return true;
+        }
+        return false;
     }
 
     private int[] jvRowsol, jvColsol, jvV, jvFree, jvMatches, jvD, jvPred, jvCollist;

@@ -990,3 +990,28 @@ virtual `Run()`; the thread counts and the `lowestPriority` detector are virtual
 Two runs of each level gave exactly the same expansions, visited states and solution. A deterministic run is still just
 *one* sample of the search order (a change can win or lose by luck, e.g. an early tie), so for a decision look at several
 levels, not just one.
+
+
+## Phase 17 - Linear conflicts (Claude)
+
+From the wiki: two boxes that are **neighbours along an axis** can't be pushed along that axis at all - towards each other
+is blocked, and pushing one away needs the player to stand on the other box. So both can only be pushed perpendicularly.
+If neither of them has a perpendicular push that brings it 1 push closer to its assigned goal (the goal from the minimum
+matching), one of them has to step aside and come back later: at least 2 extra pushes, so the heuristic gets **+2** for
+the pair. Each box is counted in at most one pair (three boxes in a row still cost only +2, see the wiki's pitfalls).
+Forward search only: in the pull game, two neighbouring boxes can still be pulled apart along the axis.
+
+It may overlap with the "boxes on the path" penalty (Phase 8) - the solver doesn't need an admissible heuristic, the
+measurement decides. Measured with the deterministic mode (Phase 16), one run per level:
+
+| Level                  | expansions without | with           |
+|------------------------|-------------------:|---------------:|
+| orig_43                | 6,102,179          | **4,681,641** (-23%) |
+| orig_2 (no goal room)  | 37,605             | **26,461** (-30%) |
+| autosoko_15            | 797                | **586** (-26%) |
+| reddit01               | 1,897              | 3,478 (+83%)   |
+| 13 other levels        | | within 2% / unchanged |
+
+In the normal multi-threaded mode `orig_43` takes **1.4-2.0s** instead of 2.9-3.5s, and `orig_4` was solved in 1:23 (the
+run without linear conflicts ran out of memory this time - its run time varies a lot). On by default,
+`SOKO_NO_LINEAR_CONFLICTS` turns it off.
