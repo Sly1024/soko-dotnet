@@ -942,3 +942,19 @@ The dropped predecessors are exactly the states with PI-corrals - and the forwar
 there through other pushes). Every dropped state is a lost meeting point, so the frontiers meet much later. Pruning on one
 side of a bidirectional search can be counterproductive. It's implemented (`PICorralPruner.Allows`) but switched off
 (`Solver.PICorralPruningBackward`).
+
+
+## Phase 15 - Smaller experiments (Claude)
+
+* **Tie-breaking**: inside a priority bucket (FIFO), equally good states are expanded breadth-first. Preferring the lower `h`
+  (key = `priority * 256 + h`) reduced the visited states on orig_3/orig_17 (orig_17: 0.75s instead of 1.05-1.19s), but
+  orig_43 got slower (3.4-3.6s vs. 3.0-3.2s) and the small levels 3-4x slower (many more, sparsely used buckets). Not kept.
+* **Heuristic weight 3 on orig_13**: still out of memory (like weight 2).
+* **Incremental matching** (warm start from the parent's assignment for each child): doesn't pay with this architecture -
+  the parent's matching isn't stored, and computing it once per expansion costs about as much as the warm starts save
+  (~1.7 heuristic calls per expansion).
+* **PI-corral allocation**: the merged-corral list is reused (gen-0 GCs per orig_43 run: 35 -> 3).
+
+A measurement note: Git Bash's `timeout` doesn't reliably kill the solver process on Windows - a timed-out run kept running
+in the background (with 8GB) and disturbed the following measurements. Long runs are now started from PowerShell with
+`WaitForExit(timeout)` + `Kill()`.
