@@ -41,6 +41,7 @@ public class PICorralPruner
     readonly bool[] isCorralBox;      // [pos], reset after each evaluation
     readonly List<int> corralBoxes = [];
     readonly List<int> bestBoxes = [];
+    readonly List<int> mergedComps = [];
 
     public PICorralPruner(Level level)
     {
@@ -157,7 +158,9 @@ public class PICorralPruner
     private bool Evaluate(int start, PlayerReachable reachable, int[] table, int[] boxes, out bool needsWork)
     {
         needsWork = false;
-        var merged = new List<int> { start };
+        var merged = mergedComps;    // reused, no allocation per evaluation
+        merged.Clear();
+        merged.Add(start);
         inSet[start] = true;
         try
         {
