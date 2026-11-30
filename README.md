@@ -552,9 +552,124 @@ with the tables above):
 Over the whole of Phase 8, `orig_43` went from 1:38 - 2:18 to 0:41 - 1:01. The hot spots now: MoveStateInto (25%), 
 flood fill (21%), heuristic (17%), CompactHashTable (14%).
 
+### CompactHashTable: cooperative resize
+The profile showed a smaller, but annoying issue: when a visited table gets full (90% load factor), it doubles its size,
+and the resize was done by a single thread, while every other thread that wanted to insert just spun on the write lock.
+On `orig_43` there are 4-6 resizes, 2-4 seconds in total, and the last ones copy ~60M entries.
+
+The threads that are waiting anyway might as well help. The resize now works like this:
+1. Only one thread starts the resize (`resizeInProgress` flag, `CompareExchange`). Other threads that also hit the load 
+   factor limit just return and continue.
+2. It takes the write lock. That waits for the inserts already in progress, and blocks the new ones.
+3. It allocates the new table and publishes a `ResizeJob`. The old table is split into chunks of 64K slots.
+4. Every thread that tries to insert now (`AcquireReadLockOrHelpResize()`) doesn't spin, it *claims* a chunk with
+   `Interlocked.Increment(ref job.nextChunk)` and copies it. Each chunk index is handed out exactly once, so it doesn't 
+   matter how many threads show up to help (with no helpers the starting thread copies everything itself). When there are 
+   no chunks left, it waits until the resize is finished.
+5. The starting thread copies chunks as well, then waits until `chunksDone == totalChunks`, publishes the new table and 
+   releases the write lock.
+
+The single-threaded copy didn't have to care about thread safety, but now several threads write the new table at the 
+same time. Luckily we already have the per-slot "lock" from `TryAdd()`: CAS the key slot `0 -> LOCKED`, write the value, 
+publish the key. Every key of the old table is copied exactly once, so we don't have to worry about duplicates.
+
+Readers are not affected at all: nobody writes the old table during the resize, so they can keep reading it until the new
+table is published.
+
+A small but important detail: while a thread waits for the resize to finish, it must only *read* the lock state
+(`IsWriterWaitingOrActive`). If it kept trying to get the read lock (increment + decrement `_readers`), the resizer, which 
+is waiting for `_readers` to drop to zero, could be delayed again and again.
+
+#### One resize at a time
+During a resize both the old and the new table are in memory, and if the forward and the backward table happened to 
+resize at the same time, the memory peak would be even higher. Resizes are rare and take many milliseconds, so this is 
+a place where a plain `lock` on a static object (`CompactHashTableGlobal.ResizeLock`) is perfectly fine. (It's in a 
+non-generic class on purpose: a static field in `CompactHashTable<TValue>` would exist once per `TValue` type.)
+
+The order matters: the resizing thread takes **its own write lock first**, and only then the static lock. The other 
+threads that reach the load factor limit don't block in `Resize()`: because of the `resizeInProgress` flag they return 
+immediately (that's what lets them help with the copy later, in `AcquireReadLockOrHelpResize()`). So if the resizing 
+thread waited for the static lock (or allocated the new table) without holding the write lock, the other threads would 
+keep inserting into the 90% full table, and it could fill up completely - and then the probing in `FindKeyOrEmpty()` 
+never finds an empty slot and loops forever. This is not just theory: an earlier version that let the table work while waiting 
+hung immediately in the stress test, where the tables start at 16 slots.
+
+#### Stress test
+A standalone stress test compiles the real `CompactHashTable.cs`. 12 threads each insert *all* the keys, each thread in 
+its own random order, into tables that start at 16 slots, so they resize ~20 times per round, with 1, 2 or 4 tables 
+growing at the same time. It checks that every key was accepted by exactly one `TryAdd()`, that every key is present 
+afterwards with its own value, and that a key is visible right after `TryAdd()` returned. Up to 360 resizes per run: 
+no errors.
+
+#### Result
+| Resize time                                   | Single-threaded | Cooperative |
+|-----------------------------------------------|----------------:|------------:|
+| Stress test (30M keys, 12 threads, 42 resizes) | 1.65 s         | **0.60 s**  |
+| `orig_43` (profiling build, 4-6 resizes)       | 2.0 - 4.0 s    | **1.28 s**  |
+
+The resize was only 2-3% of the total run time, so this is not a big win for the solving time, but the pauses are 
+~3x shorter. The memory peak during a resize is still the same: old + new table.
+
+### Move generation without allocation
+`GetPossiblePushMoves()` / `GetPossiblePullMoves()` used to be iterators (`yield return`), always called with `.ToArray()`:
+an iterator object and an array for every expansion, which caused most of the ~750 gen-0 GCs per `orig_43` run. Now they
+write into a `Move[]` buffer owned by the solver thread and return the count: 7 GCs per run, move generation 22% faster.
+
+### Holding back the best child
+Every dequeued state has to be re-created with `MoveStateInto()` (walking the search tree, ~50 steps on average), which is
+the most expensive part of an expansion. But a child of the current state is just 1 step away. So the best child of an
+expansion is not put into the queue: if its priority is not worse than the queue's lowest priority, the same thread
+expands it next (1-step walk, no Enqueue/Dequeue). `HoldSlack` allows a bit worse children too, but that makes the search
+greedier, and the effect on the number of visited states was lost in the run-to-run noise, so it's 0. The gain is
+small (~3% more states/s): the best child is usually *worse* than the queue's best (a push that doesn't decrease `h`
+increases the priority).
+
+### Tunnels
+A tunnel cell has walls on both sides (perpendicular to the movement). If a box is pushed onto a tunnel cell (not a goal),
+and the next cell is a tunnel cell too, the only child of that state is pushing the same box further. Any position inside
+the tunnel is equivalent for the rest of the board: the box blocks the tunnel the same way wherever it is, and pushing it
+deeper only frees cells behind it. Two boxes can never be in the same tunnel (without goals in it): the player can never
+get between them, so they can only be pushed towards each other, and the freeze deadlock check catches them when they touch.
+We stop at the last tunnel cell (pushing the box out of the tunnel is a real choice), and on goals (the box might need to
+stay there). The backward search does the same with pulls (initial box positions instead of goals).
+
+The forced child is always "held back" (see above), so the search goes depth-first through the tunnel. The move generator
+gets the continuation as a filter, so only that one move is checked instead of generating all moves.
+`orig_3`: ~13M instead of ~18-19M visited states, 5.2-6.0s instead of 7.8-8.7s.
+
+A side note: the same-box detection (`isSameBoxAsBefore`, used for `PunishNotSameBox`) only works if the cell beyond the
+box was reachable before the push, so pushes along a corridor are punished as if the player switched boxes. That looks like
+a bug, but the "fixed" version is much slower on the bigger levels (`orig_3`: 6s vs. >90s), so `PunishNotSameBox` seems to
+be tuned with it. The fixed version is behind the `SOKO_NEW_SAMEBOX` environment variable.
+
+### Faster flood fill
+A benchmark on real boards (random push/pull walks with the solver's own `State`, all variants cross-checked) compared the
+current fill, an optimized version of it, the scanline fill (`Filler.Fill3`) and two bitboard fills (`ulong` per 64 cells,
+`R = (R | R<<1 | R>>1 | R<<w | R>>w) & free` until nothing changes):
+
+| Level        | Filler2 | Filler2Opt | Fill3 | Bitboard |
+|--------------|--------:|-----------:|------:|---------:|
+| orig_3       | 277 ns  | 153 ns     | 246 ns| **108 ns** |
+| orig_43      | 363 ns  | 219 ns     | 374 ns| **174 ns** |
+| orig_4       | 450 ns  | **242 ns** | 292 ns| 257 ns   |
+| maze 41x31   | 1700 ns | **938 ns** | 1321 ns | 3254 ns |
+| room 30x30   | 4816 ns | 2628 ns    | 2658 ns | **1292 ns** |
+
+The bitboard costs words x iterations (the longest walking distance), so it wins in open rooms and loses badly in mazes.
+The optimized stack fill is 1.6-2.4x faster everywhere: the stack is a plain `int[]` with the stack pointer in a local
+(register) instead of `DynamicList` (whose fields are read/written through memory on every `Add`/`Pop`, with a capacity
+check), and no bounds checks (each cell is pushed at most once, and the wall perimeter keeps the fill inside the table).
+In the solver: ~7-13% more states/s.
+
+### ContainsKey false positives
+`ContainsKey` did `keys[FindKeyOrEmpty(key)] != 0`. For a missing key the probe returns an empty slot, and another thread
+can insert a *different* key into that slot before the second read, so it reported a key that wasn't in the table. Rare
+(2-3 times in ~40M queries in a stress test), but the solver does hundreds of millions of these checks: once in a while it
+took a non-existent state as the meeting point of the forward and backward search, and `PrintSolution` looped forever
+(looking up key 0 matches any empty slot) until it ran out of memory. Fix: compare with the key.
 
 
-## Phase ? - Goal room packing
+## Phase 9 - Goal room packing
 
 ### Simple case: one goal room
 
@@ -588,3 +703,315 @@ Goal room of original level 1
 ### Multiple goal rooms
 * similar to the simple case, but solve each goal room separately
 * the "main" solve will have multiple choke points (sinks) and those will act as goal positions where we need to push boxes, but they have a capacity now.
+
+### Implementation (Claude)
+This implements the simple case, with one restriction: the choke point must be a **tunnel cell** (walls on both sides),
+so a box can only go straight through it into the room.
+
+#### Detecting the goal room (`GoalRoom.cs`)
+For every candidate cell C (not a wall, goal, initial box or the player), treat it as a wall and flood-fill from one goal.
+That's the room. C is valid if the room contains all goals, no initial box and not the player, and C is a tunnel cell
+along some direction d with C+d inside the room and C-d (the entry cell E) and C-2d (where the player pushes from) outside.
+The smallest valid room wins. `soko.exe level.sok --goal-room` draws the result. 5 of the test levels have one:
+```
+orig_2                     C = choke point, E = entry cell
+##############             . = goal, , = other room cell
+#..,,#     ###
+#..,,# $  $  #
+#..,,#$####  #
+#..,,CE@ ##  #
+#..,,# #  $ ##
+```
+Why a tunnel cell? A choke point with diagonal walls can have several push directions into the room, and then the two
+phases interact: the main phase delivers the box from one side, but the room plan may need a push from the other side,
+and the path there could be blocked by other boxes outside. With a tunnel cell there is exactly one way in, and after
+pushing a box onto C the player stands on E, exactly where the push into the room starts. (The very first version took
+the smallest room, and that was always one cell *inside* the room, next to the doorway.)
+
+#### Room phase (`GoalRoomPacking.PlanRoom`)
+A small, single-threaded A* over the room: the boxes are a bitmask over the room cells + C (at most 64 cells), plus the
+normalized player position. Moves: pushes inside the room, and *spawn*: a box appears at C, if C is free, the player can
+reach E and not all boxes are in yet. The player can only use the room, C and E. Heuristic: for each box not on a goal the
+pushes to the nearest goal, for each not-yet-spawned box the distance from C (+1). Dead cells and 2x2 freeze deadlocks are
+pruned. The result is a packing plan: for every box, the pushes between its spawn and the next spawn. It's cheap: 104 to
+7,375 states, up to 1.9M for the 20-goal room of `orig_4` (2 seconds).
+
+#### Main phase: the virtual corridor
+Instead of teaching the solver to make boxes disappear ("despawn"), the main level is built so that it's a plain Sokoban
+level: the room becomes walls, and behind C there is a straight, 1-wide **virtual corridor of N goal cells** (N = number
+of boxes), the table is padded if it doesn't fit. Every box has to be pushed through C into the corridor, which is
+exactly "push it onto C and it disappears", and the whole solver (bidirectional search, deadlocks, heuristic, tunnels)
+works unchanged:
+```
+####################
+############     ###
+############ $  $  #
+############$####  #
+#..........  @ ##  #      orig_2's main level
+############ #  $ ##
+############ ##$ $ #
+######### $  $ $ $ #
+#########    #     #
+####################
+```
+The corridor must not cross or touch the outside area; if it would, we fall back to the normal solver. The corridor
+cells are goals, but the tunnel rule still pushes boxes along it (`Level.sinkCorridor`): all its cells have to be filled,
+so a box that stops early would block the rest. That halved the main phase (`orig_3`: 1.07s -> 0.48s).
+
+#### Combining the solutions
+The main phase's pushes inside the virtual corridor are dropped, and after the k-th push onto C, the k-th segment of the
+room plan is inserted. Then the walking moves are computed by replaying the pushes on the real level, and the result is
+checked by the verifier. Why it's valid: after a box is pushed onto C the player is on E, where the room plan starts; the
+room plan only uses cells that are the same in the real level; the main phase never touches the room, and when it
+continues, C is free (the plan moves every box off C before the next spawn) and the player can walk out of the room (the
+next spawn requires E to be reachable). If any step fails, the normal solver runs instead (`--no-goal-room` forces that).
+
+#### Result
+| Level   | Goal room packing | Normal solver |
+|---------|------------------:|--------------:|
+| orig_1  | 0.08s             | 0.05s         |
+| orig_2  | 0.22s             | 0.22s         |
+| orig_3  | **0.48s**         | 5.5s          |
+| orig_17 | **0.97s**         | 3.2s          |
+| orig_4  | main phase not solved in 6.5 min | out of memory after 4 min |
+
+The room phase is never the problem. `orig_4` (20 boxes) is still out of reach: its main phase is simply hard.
+
+## Phase 10 - PI-Corral pruning (Claude)
+
+Based on the [Solver page of the Sokoban wiki](http://sokobano.de/wiki/index.php?title=Solver#PI-Corrals).
+
+### Definitions
+* **Corral**: an area the player can't reach, enclosed by boxes (and walls). The corral's boxes are the boxes next to the
+  area (on its barrier, or inside it).
+* **I-corral**: every push of a corral box that can be made from *outside* the corral goes *into* the corral. For this
+  check all other boxes are treated as absent: they could be pushed away later, so a push they currently block still counts.
+* **PI-corral**: an I-corral where the player can perform *all* legal inward pushes right now.
+
+### The pruning rule
+If a PI-corral still needs work (one of its boxes isn't on a goal, or there's an empty goal inside it), one of its boxes
+has to be pushed inwards sooner or later. Such a push can't change anything outside the corral: the player's access to
+the rest of the board doesn't shrink, so every push sequence outside is still possible afterwards. So we might as well
+do it now: **only the pushes of the corral's boxes are generated**. It preserves solvability (and push optimality).
+
+A nice side effect: if a PI-corral needs work but there is no legal inward push at all, it can never be solved - a
+*corral deadlock*, and the state gets no children.
+
+### Implementation (`PICorral.cs`)
+After the forward search generated the moves of a state (the reachable map is valid at that point):
+1. Find the corrals: connected components of the free cells the player can't reach.
+2. For each corral, check the pushes of its boxes in all 4 directions, skipping pushes from inside the corral (not a first
+   push), pushes with a wall or another corral box in the way, and pushes onto dead cells (illegal):
+   * an outward push (target outside the corral) means it's not an I-corral,
+   * an inward push whose player cell isn't reachable now (an outside box is in the way) means it's not a PI-corral,
+   * if the target or the player cell is in *another* corral, the two are merged (multi-room corral) and checked again.
+3. Of all PI-corrals that need work, take the one with the fewest boxes, and keep only the moves of its boxes.
+
+Treating a push as legal when it isn't (e.g. it would create a freeze deadlock) only makes the check stricter, so the
+simple dead cell test is enough for safety. The backward search (pulls) doesn't use it: there's no direct equivalent.
+
+### Result
+| Level   | Forward states with / without | Time with / without |
+|---------|------------------------------:|--------------------:|
+| orig_43 | **2.6M** / 54-62M             | **3.1-3.4s** / 52-60s |
+| orig_17 | **0.93M** / 3.3M              | **1.7s** / 3.5s     |
+| orig_3  | **4.5M** / 7.2M               | 5.1s / 5.6s         |
+| small03 | 5.5K / 8.3K                   | ~same               |
+
+`orig_43` - the level used for all the performance measurements so far - is now solved in ~3 seconds instead of a minute.
+`orig_4` is still out of reach (out of memory after 3.5 minutes, 260M states).
+
+### Other ideas from the wiki page
+* **Lower bound**: minimum perfect matching (Hungarian method, O(N^3)) instead of the greedy matching; it also detects
+  "bipartite deadlocks" (no perfect matching exists). Linear conflicts (+2 when two boxes block each other on the way to
+  their goals). Frozen boxes on goals can be treated as walls, the distances have to be recomputed then.
+* **Deadlocks**: closed diagonal deadlocks, bipartite deadlocks, deadlocks due to frozen boxes (a box frozen on a goal cuts
+  off another box from all goals), precomputed deadlock patterns.
+* **Temporary auxiliary pushes**, **parking**, **limited search**: not used here.
+
+
+## Phase 11 - Minimum matching lower bound (Claude)
+
+The heuristic matched boxes to goals greedily: sort all (box, goal) pairs by distance, take the shortest pair whose box
+and goal are both still free. The wiki's recommendation is a **minimum-cost perfect matching** (Hungarian method, O(n^3)):
+it finds the assignment of boxes to goals with the smallest total cost, which is a much better (and admissible) lower
+bound. The costs are the same as before: push distance + the number of boxes on the box's path to the goal (path masks,
+Phase 8). Only the boxes not on a target and the free targets take part, so the matrix is usually small.
+
+Two more things come for free:
+* **Bipartite deadlocks**: if there is no perfect matching with finite costs (every box may reach some goal, but not all
+  of them at the same time), the state is a deadlock and is pruned.
+* For the backward search (pulls) the targets are the *initial box positions* - the greedy version checked the goal
+  positions for "target already has a box", which is only right for the forward search.
+
+| Level   | Visited states, greedy | Hungarian | Time, greedy | Hungarian |
+|---------|-----------------------:|----------:|-------------:|----------:|
+| orig_3  | 10.5M                  | **0.5-1.1M** | 4.9-5.2s  | **0.39-0.46s** |
+| orig_17 | 2.0M                   | 1.2-1.5M  | 1.5s         | 0.94s     |
+| small03 | 12K                    | **2K**    | 0.05s        | 0.03s     |
+| orig_1  | 8-14K                  | 3K        | 0.05s        | 0.04s     |
+| orig_43 | 6.6M                   | 8.3M      | 3.2s         | 3.2-3.4s  |
+
+The solutions also got shorter on some levels (small03: 114-116 pushes instead of 134-136).
+
+With goal room packing + PI-corral pruning + the minimum matching, **`orig_4` is solved for the first time**: 2:13 (the room
+phase takes 2s, the main phase with 20 boxes the rest), 387 pushes. Every other test level is solved in at most 3.4s.
+
+`SOKO_HEURISTIC=greedy` selects the old greedy matching.
+
+### Heuristic weight
+The priority is `2 * h + g` (Phase 6). With the new heuristic the best weight depends on the level:
+
+| Level   | weight 1 | weight 2 | weight 3 | weight 4 |
+|---------|---------:|---------:|---------:|---------:|
+| orig_43 | **1.0-1.4s** | 2.9-3.6s | 4.1-4.9s | 8.1s |
+| orig_17 | 2.8s     | ~1s      | 0.77s    | **0.70s** |
+| orig_3  | 2.7s     | 0.37s    | 0.12s    | **0.07s** |
+| orig_2  | 11.8s    | 0.25s    | 0.12s    | **0.09s** |
+| orig_4  |          | **2:13** | out of memory | |
+
+There's no single best value, so it stays 2 (`Solver.HeuristicWeight`), which is the only one that solves `orig_4`.
+
+
+## Phase 12 - Deadlock detection (Claude)
+
+First, the cost of the existing checks: the freeze deadlock check (inside `ApplyMove`) is only ~4.6% of the solving time
+on `orig_43`, so making it faster (e.g. with a lookup table) wouldn't gain much. The better lever is detecting *more*
+deadlocks. Three of the wiki's deadlock types are covered now:
+* **Corral deadlocks**: PI-corral pruning finds them as a side effect (a PI-corral that needs work but has no legal inward
+  push), Phase 10.
+* **Bipartite deadlocks**: the minimum matching finds them (no perfect matching with finite costs), Phase 11.
+* **Deadlocks due to frozen boxes** (new): when a push freezes boxes on goals, the freeze check used to accept it. But
+  those boxes are walls from now on, and they can cut off another box from all remaining goals. So in that case a reverse
+  search from the free goals (with the frozen boxes as walls) finds the cells from which a box can still reach a goal,
+  and any other box outside them means deadlock. The backward search does the same with pulls and the initial box
+  positions. It only runs when a move freezes boxes on targets, so it costs nothing measurable - but it also fires rarely
+  (`orig_43`: ~500 times, most levels: never).
+
+Not done: closed diagonal deadlocks (mostly in checkerboard levels) and precomputed deadlock patterns.
+
+### Where things stand
+All test levels are solved and verified. `orig_43` takes ~3s (was ~1 minute before Phase 10), `orig_4` 1.5-2 minutes
+(was never solved). `orig_13` (16 boxes, a goal area with several entrances, so no goal room packing) is not solved in
+5 minutes.
+
+
+## Phase 13 - Faster minimum matching: LAPJV (Claude)
+
+After Phase 11 the heuristic was the biggest cost (28% of the time on `orig_43`, 46% on `orig_3`). A benchmark on real
+states (random push and pull walks, every variant cross-checked against the Hungarian method on all samples) split it up:
+
+| Level (boxes)   | Hungarian `int[,]` | flat array | build matrix only | warm start | **LAPJV** | greedy |
+|-----------------|------:|------:|-----:|------:|---------:|------:|
+| orig_43 (9)     | 2002  | 1929  | 383  | 1843  | **854**  | 1023  |
+| orig_3 (11)     | 2795  | 2607  | 438  | 2544  | **1164** | 1302  |
+| orig_13 (16)    | 6960  | 6156  | 931  | 6518  | **2461** | 4903  |
+| orig_4 (20)     | 14636 | 13046 | 1340 | 13466 | **3511** | 3867  |
+
+(ns per call)
+* A flat `int[]` instead of `int[,]` (2D arrays are bounds-checked in both dimensions): ~10%.
+* Building the cost matrix is only 15-25%, the matching itself is the expensive part.
+* A fast path (if every box's cheapest goal is a different one, that's the optimum) is correct, but almost never applies:
+  boxes tend to compete for the same goals.
+* Warm start (row minima as potentials, pre-assign rows to their cheapest free column) doesn't help either, for the same reason.
+* **Jonker-Volgenant (LAPJV)**: column reduction, reduction transfer and two passes of "augmenting row reduction" assign most
+  rows cheaply, and only the remaining free rows need a shortest augmenting path. Same results on every sample,
+  2.2-3.7x faster - the exact minimum matching is now as fast as the old greedy approximation.
+
+In the solver: `orig_43` 2.8s instead of 3.2s, `orig_4` **1:03** instead of 1:23-2:13.
+
+
+## Phase 14 - PI-corrals in the backward search? (Claude)
+
+In the pull game there's no direct PI-corral: from outside, a barrier box can only be pulled *outwards*, which does change
+the outside. But the backward search generates *predecessors*: a child S of the backward search is a state from which the
+push S -> T leads to the parent T. If S has a PI-corral that needs work and the pushed box isn't one of its boxes, the
+forward search would never use that edge, so the backward search doesn't need S either. That is valid: each direction stays
+complete on its own (every solvable state keeps a solution path with the allowed edges), and the start state is in the
+forward table from the beginning, so the two searches still meet.
+
+It drops a lot of predecessors (orig_17: 1.2M), but it doesn't help, and on `orig_4` it's a disaster:
+
+| Level   | with      | without   |
+|---------|----------:|----------:|
+| orig_43 | 2.8-3.2s  | 2.8-3.2s  |
+| orig_3  | 0.45-0.51s| 0.24-0.60s|
+| orig_4  | not solved in 400s (forward: 233M states) | **43s** |
+
+The dropped predecessors are exactly the states with PI-corrals - and the forward search visits those all the time (it gets
+there through other pushes). Every dropped state is a lost meeting point, so the frontiers meet much later. Pruning on one
+side of a bidirectional search can be counterproductive. It's implemented (`PICorralPruner.Allows`) but switched off
+(`Solver.PICorralPruningBackward`).
+
+
+## Phase 15 - Smaller experiments (Claude)
+
+* **Tie-breaking**: inside a priority bucket (FIFO), equally good states are expanded breadth-first. Preferring the lower `h`
+  (key = `priority * 256 + h`) reduced the visited states on orig_3/orig_17 (orig_17: 0.75s instead of 1.05-1.19s), but
+  orig_43 got slower (3.4-3.6s vs. 3.0-3.2s) and the small levels 3-4x slower (many more, sparsely used buckets). Not kept.
+* **Heuristic weight 3 on orig_13**: still out of memory (like weight 2).
+* **Incremental matching** (warm start from the parent's assignment for each child): doesn't pay with this architecture -
+  the parent's matching isn't stored, and computing it once per expansion costs about as much as the warm starts save
+  (~1.7 heuristic calls per expansion).
+* **PI-corral allocation**: the merged-corral list is reused (gen-0 GCs per orig_43 run: 35 -> 3).
+* **Uneven thread split** (orig_13's backward search explores ~2x more states than the forward one): 9 forward + 3 backward threads ran out of memory after 3:06, 3 + 9 after 0:55. 6 + 6 stays.
+
+A measurement note: Git Bash's `timeout` doesn't reliably kill the solver process on Windows - a timed-out run kept running
+in the background (with 8GB) and disturbed the following measurements. Long runs are now started from PowerShell with
+`WaitForExit(timeout)` + `Kill()`.
+
+
+## Phase 16 - Deterministic mode (Claude)
+
+The multi-threaded search is different on every run (`orig_43` visited anywhere from 70M to 250M states before Phase 10),
+so comparing two versions of the search needed many runs. All of that nondeterminism comes from the threads: which
+thread dequeues which state, whose `TryAdd` wins (and so which parent - and "last move" - is stored), a temporarily
+stale `lowestPriority`, and when the two frontiers happen to meet. Everything else is already deterministic: the Zobrist
+bitstrings use a fixed seed, the buckets are FIFO, the PI-corral detection scans the cells in order.
+
+`soko.exe level.sok --deterministic` uses `DeterministicSolver`, a subclass of `Solver`: one forward and one backward
+solver object, alternating one expansion each, in a single task. With one thread the concurrent collections behave like
+plain ones and `lowestPriority` is always exact, so the background thread that corrects it isn't started. The solver
+prints the number of expansions and visited states, which are now an exact metric: one run per version is enough.
+It also works for goal room packing (the main phase runs through the same solver).
+
+The only changes to `Solver`: `Solve()` is split into `Setup()` (tables, queues, start/end states, solver objects) and a
+virtual `Run()`; the thread counts and the `lowestPriority` detector are virtual properties; the solver thread classes are
+`protected` and count their expansions.
+
+| Level                     | expansions  | deterministic | normal (12 threads) |
+|---------------------------|------------:|--------------:|--------------------:|
+| orig_2                    | 37,605      | 0.43s         | 0.15s (goal room)   |
+| orig_3 (no goal room)     | 102,932     | 0.75s         | 0.4s                |
+| orig_17 (no goal room)    | 1,131,382   | 3.8s          | ~1s                 |
+| orig_17 (goal room)       | 201,196     | 0.81s         | 0.5s                |
+| orig_43                   | 6,102,179   | 45-50s        | ~3s                 |
+
+Two runs of each level gave exactly the same expansions, visited states and solution. A deterministic run is still just
+*one* sample of the search order (a change can win or lose by luck, e.g. an early tie), so for a decision look at several
+levels, not just one.
+
+
+## Phase 17 - Linear conflicts (Claude)
+
+From the wiki: two boxes that are **neighbours along an axis** can't be pushed along that axis at all - towards each other
+is blocked, and pushing one away needs the player to stand on the other box. So both can only be pushed perpendicularly.
+If neither of them has a perpendicular push that brings it 1 push closer to its assigned goal (the goal from the minimum
+matching), one of them has to step aside and come back later: at least 2 extra pushes, so the heuristic gets **+2** for
+the pair. Each box is counted in at most one pair (three boxes in a row still cost only +2, see the wiki's pitfalls).
+Forward search only: in the pull game, two neighbouring boxes can still be pulled apart along the axis.
+
+It may overlap with the "boxes on the path" penalty (Phase 8) - the solver doesn't need an admissible heuristic, the
+measurement decides. Measured with the deterministic mode (Phase 16), one run per level:
+
+| Level                  | expansions without | with           |
+|------------------------|-------------------:|---------------:|
+| orig_43                | 6,102,179          | **4,681,641** (-23%) |
+| orig_2 (no goal room)  | 37,605             | **26,461** (-30%) |
+| autosoko_15            | 797                | **586** (-26%) |
+| reddit01               | 1,897              | 3,478 (+83%)   |
+| 13 other levels        | | within 2% / unchanged |
+
+In the normal multi-threaded mode `orig_43` takes **1.4-2.0s** instead of 2.9-3.5s, and `orig_4` was solved in 1:23 (the
+run without linear conflicts ran out of memory this time - its run time varies a lot). On by default,
+`SOKO_NO_LINEAR_CONFLICTS` turns it off.

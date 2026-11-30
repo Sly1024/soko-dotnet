@@ -9,11 +9,14 @@ public class ConcurrentBucketedPriorityQueue<T>
     public int lowestPriority;
     private int count = 0;
 
-    public ConcurrentBucketedPriorityQueue(int initialMaxPriority = 100)
+    /// <param name="lowestPriorityDetector">
+    /// start the background thread that fixes a too high lowestPriority hint (only needed with several threads)
+    /// </param>
+    public ConcurrentBucketedPriorityQueue(int initialMaxPriority = 100, bool lowestPriorityDetector = true)
     {
         buckets = new(initialMaxPriority, () => new ConcurrentExpandingQueue<T>());
         lowestPriority = initialMaxPriority;
-        Task.Factory.StartNew(LowestPriorityDetector, TaskCreationOptions.LongRunning);
+        if (lowestPriorityDetector) Task.Factory.StartNew(LowestPriorityDetector, TaskCreationOptions.LongRunning);
     }
 
     public void Enqueue(T item, int priority)

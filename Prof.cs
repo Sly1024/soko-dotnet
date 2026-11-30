@@ -24,8 +24,9 @@ public static class Prof
     // event counters
     public enum C
     {
-        Expansions, Children, MoveStateIntoSteps,
-        HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks,
+        Expansions, Children, MoveStateIntoSteps, ChildKept, ChildNotKept,
+        TunnelForced, TunnelFallback, PICorralPruned, PICorralPrunedMoves, PICorralDeadlock, PICorralBackwardPruned, DeadlockFrozenCutOff, MatchingFastPath, MatchingFull, LinearConflict,
+        HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks, HashResizeHelped,
         QEnqReserveCasFail, QEnqCommitSpin, QDeqHeadCasFail, QResize, QEmptyBucketSkips,
         RwReadBackoff, RwWriteWaitSpins,
         ReachCalcCalls, ReachFills, ReachFillCells,

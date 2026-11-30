@@ -2,6 +2,12 @@ using System.Threading;
 
 namespace soko.Collections;
 
+// shared by ALL CompactHashTable instances (a static field in the generic class would be per TValue type)
+internal static class CompactHashTableGlobal
+{
+    public static readonly object ResizeLock = new();
+}
+
 public class CompactHashTable<TValue>
 {
     private const ulong LOCKED_STATE = 1;
@@ -82,7 +88,7 @@ public class CompactHashTable<TValue>
             return false;
         }
 
-        rwLock.AcquireReadLock();   // resize is blocked until we release the read lock
+        AcquireReadLockOrHelpResize();   // resize is blocked until we release the read lock
 
         // check if table changed (resized)
         var _table2 = Volatile.Read(ref table);
@@ -133,7 +139,10 @@ public class CompactHashTable<TValue>
     public bool ContainsKey(ulong key)
     {
         var _table = table;
-        return _table.keys[FindKeyOrEmpty(_table, key)] != 0;
+        // Compare with the key, not just "!= 0": if the key is not present, FindKeyOrEmpty returns an EMPTY slot, and
+        // another thread may insert a different key into that slot before we read it again here - "!= 0" would then
+        // report a key that isn't in the table (that caused a bogus solution state and an endless PrintSolution loop).
+        return _table.keys[FindKeyOrEmpty(_table, key)] == key;
     }
 
     /// <summary>
@@ -148,32 +157,135 @@ public class CompactHashTable<TValue>
         }
     }
 
-    private void Resize()
+    /*
+     * Cooperative resize
+     *
+     * Only one thread starts a resize (resizeInProgress flag). It takes the write lock, which waits for the inserts
+     * already in progress and blocks new ones. Then it takes a static lock, so only one table (of all instances) resizes
+     * at a time - both the old and the new table are in memory during a resize. It allocates the new table and publishes
+     * a ResizeJob.
+     *
+     * The copy is split into chunks. Any thread that wants to insert while the write lock is held doesn't just spin: it
+     * claims chunks (Interlocked.Increment on nextChunk, each chunk index is handed out exactly once) and copies them,
+     * until there are none left, and only then waits for the resize to finish. We don't need to know how many threads
+     * will help; with no helpers the starting thread copies all chunks itself.
+     *
+     * Since several threads write the new table at the same time, the copy uses the same slot "lock" as TryAdd:
+     * CAS the key slot 0 -> LOCKED, write the value, publish the key. Every key of the old table is copied exactly once,
+     * so there are no duplicates to worry about.
+     *
+     * Readers are not affected: they keep reading the old table, which doesn't change while all writers are blocked,
+     * until the new table is published.
+     */
+
+    private const int ResizeChunkSize = 1 << 16;    // slots per chunk
+
+    private class ResizeJob(Table oldTable, Table newTable)
     {
-        long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        rwLock.AcquireWriteLock();
-        // check if in the meantime another thread had done the resize
-        if (count < sizeTimesLoadFactor)
-        {
-            rwLock.ReleaseWriteLock();
-            return;
-        }
+        public readonly Table oldTable = oldTable;
+        public readonly Table newTable = newTable;
+        public readonly int totalChunks = (oldTable.keys.Length + ResizeChunkSize - 1) / ResizeChunkSize;
+        public int nextChunk = 0;     // next chunk index to claim
+        public int chunksDone = 0;    // number of chunks finished
+    }
 
-        var table2 = new Table(table.keys.Length * 2);
+    private volatile ResizeJob resizeJob;
+    private int resizeInProgress = 0;
 
-        for (var idx = 0; idx < table.keys.Length; idx++)
+    private void AcquireReadLockOrHelpResize()
+    {
+        int spins = 0;
+        while (!rwLock.TryAcquireReadLock())
         {
-            var key = table.keys[idx];
-            if (key != 0)
+            // a resize is starting or running: help with the copy, then wait until it's done.
+            // Only *read* the lock state while waiting, so we don't disturb the resizer waiting for the readers to drain.
+            while (rwLock.IsWriterWaitingOrActive)
             {
-                var t2_idx = FindKeyOrEmpty(table2, key);
-                table2.keys[t2_idx] = key;
-                table2.values[t2_idx] = table.values[idx];
+                var job = resizeJob;
+                if (job != null && CopyChunks(job) > 0) soko.Prof.Inc(soko.Prof.C.HashResizeHelped);
+
+                if (++spins < 50) Thread.SpinWait(4 << (spins & 7));
+                else Thread.Yield();
             }
         }
-        sizeTimesLoadFactor = (int)(table2.keys.Length * loadFactor);
-        Volatile.Write(ref table, table2);
+    }
+
+    /// <returns>the number of chunks this thread copied</returns>
+    private int CopyChunks(ResizeJob job)
+    {
+        var oldKeys = job.oldTable.keys;
+        var oldValues = job.oldTable.values;
+        var newTable = job.newTable;
+        int copied = 0;
+
+        while (true)
+        {
+            int chunk = Interlocked.Increment(ref job.nextChunk) - 1;
+            if (chunk >= job.totalChunks) return copied;
+
+            int start = chunk * ResizeChunkSize;
+            int end = System.Math.Min(start + ResizeChunkSize, oldKeys.Length);
+            for (int idx = start; idx < end; idx++)
+            {
+                var key = oldKeys[idx];
+                if (key != 0) InsertIntoNewTable(newTable, key, oldValues[idx]);
+            }
+
+            copied++;
+            Interlocked.Increment(ref job.chunksDone);
+        }
+    }
+
+    // thread-safe insert of a key that is known to be unique (each old key is copied exactly once)
+    private void InsertIntoNewTable(Table newTable, ulong key, TValue value)
+    {
+        while (true)
+        {
+            int idx = FindKeyOrEmpty(newTable, key);
+            if (Interlocked.CompareExchange(ref newTable.keys[idx], LOCKED_STATE, 0) == 0)
+            {
+                newTable.values[idx] = value;
+                Volatile.Write(ref newTable.keys[idx], key);
+                return;
+            }
+            // another copier took this slot first, find the next empty one
+        }
+    }
+
+    private void Resize()
+    {
+        // only one thread starts the resize; the others return now and will help on their next TryAdd()
+        if (Interlocked.CompareExchange(ref resizeInProgress, 1, 0) != 0) return;
+
+        long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // Take our write lock FIRST: it waits for the in-progress inserts and blocks the new ones (those threads help
+        // with the copy instead). This way the table can't fill up while we allocate or wait for another table's resize.
+        rwLock.AcquireWriteLock();
+
+        // only one table resizes at a time (of all instances), because during a resize both the old and the new table
+        // are in memory. Resizes are rare and take many milliseconds, so a plain lock is fine here.
+        lock (CompactHashTableGlobal.ResizeLock)
+        {
+            var oldTable = Volatile.Read(ref table);
+            var newTable = new Table(oldTable.keys.Length * 2);
+
+            var job = new ResizeJob(oldTable, newTable);
+            resizeJob = job;
+            CopyChunks(job);
+
+            // the helpers may still be finishing their last chunks
+            var spinner = new SpinWait();
+            while (Volatile.Read(ref job.chunksDone) < job.totalChunks) spinner.SpinOnce();
+
+            sizeTimesLoadFactor = (int)(newTable.keys.Length * loadFactor);
+            Volatile.Write(ref table, newTable);
+            resizeJob = null;
+        }
+
         rwLock.ReleaseWriteLock();
+        Volatile.Write(ref resizeInProgress, 0);
+
         soko.Prof.Inc(soko.Prof.C.HashResize);
         soko.Prof.Inc(soko.Prof.C.HashResizeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - _t0);
     }

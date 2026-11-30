@@ -1,0 +1,51 @@
+using System;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace soko;
+
+/// <summary>
+/// Single-threaded, deterministic version of the solver (--deterministic): one forward and one backward solver, alternating
+/// one expansion each, in a single task. The same level always gives the same search, so the number of expanded states is
+/// an exact, reproducible metric for comparing changes to the search (one run instead of many noisy ones).
+///
+/// Everything else is already deterministic: the Zobrist bitstrings use a fixed seed, the buckets are FIFO, the PI-corral
+/// detection scans the cells in order. The nondeterminism of the normal solver comes only from the threads (dequeue order,
+/// which thread's TryAdd wins and so which parent is stored, a temporarily stale lowestPriority, when the frontiers meet).
+/// With a single thread the concurrent collections behave like plain ones and lowestPriority is always exact, so the
+/// background thread that corrects it isn't started.
+///
+/// It's ~6-10x slower in wall time than the normal solver (1 core instead of 12).
+/// </summary>
+public class DeterministicSolver(Level level) : Solver(level)
+{
+    protected override int ForwardThreadCount => 1;
+    protected override int BackwardThreadCount => 1;
+    protected override bool UseLowestPriorityDetector => false;
+
+    public long ForwardExpansions { get; private set; }
+    public long BackwardExpansions { get; private set; }
+
+    protected override Task Run(ForwardSolverThread[] fwdSolvers, BackwardSolverThread[] bckSolvers)
+    {
+        var fwd = fwdSolvers.Single();
+        var bck = bckSolvers.Single();
+        return Task.Run(() =>
+        {
+            try
+            {
+                while (!Finished)
+                {
+                    fwd.SolveForwardOneStep();
+                    if (Finished) break;
+                    bck.SolveReverseOneStep();
+                }
+            }
+            finally
+            {
+                ForwardExpansions = fwd.Expansions;
+                BackwardExpansions = bck.Expansions;
+            }
+        });
+    }
+}

@@ -42,7 +42,7 @@ public struct ToProcessBck
     public byte bckStateIdx;
 }
 
-class SolutionIndicator
+public class SolutionIndicator
 {
     public ulong commonState = 0;
 }
@@ -70,18 +70,71 @@ public partial class Solver(Level level)
     // in order to guide the A* to pick states that move the same box 
     public static readonly int PunishNotSameBox = 2;
 
+    // The best child of an expansion is expanded next by the same thread (skipping the queue) if its priority is
+    // <= the lowest priority in the queue + HoldSlack. 0 keeps the A* order. Larger values make the search greedier:
+    // on orig_43, 2-3 gave ~8% more states/s, but the effect on the number of visited states was lost in the noise.
+    public static readonly int HoldSlack = 0;
+
+    // priority = HeuristicWeight * h + g. With the minimum matching heuristic, 1 is best for orig_43 (1s vs 3s), 3-4 for
+    // orig_2/orig_3/orig_17, but 3 is worse for orig_4 (out of memory vs. solved in 2:13). 2 is the best compromise.
+    public static readonly int HeuristicWeight = 2;
+
+    /*
+     * Tunnels: if the last move put a box on a tunnel cell (walls on both sides, perpendicular to the movement), and the
+     * next cell in the same direction is a tunnel cell too, the only move worth considering is moving the same box
+     * further. Any position inside the tunnel is equivalent for the rest of the board (the box blocks the tunnel the same
+     * way), so we lose nothing, and it cuts all the other branches of this state. We stop at the last tunnel cell, and
+     * on a goal (forward) / initial box position (backward), because the box might need to stay there.
+     * If the continuation is not a possible move (e.g. dead cell ahead), the state is expanded normally.
+     */
+    // orig_3: ~30% fewer visited states.
+    public static readonly bool TunnelMacros = true;
+
+    // PI-corral pruning in the forward search (see PICorral.cs). orig_43: ~7M instead of ~110M visited states (3s vs 55s).
+    public static readonly bool PICorralPruning = true;
+    // The backward search could drop predecessors from which the forward search (with PI-corral pruning) wouldn't push
+    // the box: valid, but those are exactly the states the forward search visits all the time, so the two searches meet
+    // later. orig_4: not solved in 400s (forward search 233M states) instead of 43s. Off.
+    public static readonly bool PICorralPruningBackward = false;
+
+    // overridden by DeterministicSolver
+    protected virtual int ForwardThreadCount => NumSolverThreadsPerSide;
+    protected virtual int BackwardThreadCount => NumSolverThreadsPerSide;
+    protected virtual bool UseLowestPriorityDetector => true;
+
     public Task Solve()
     {
+        var (fwdSolvers, bckSolvers) = Setup();
+        return Run(fwdSolvers, bckSolvers);
+    }
+
+    /// <summary>Runs the solver threads until a solution is found (or a stop is requested).</summary>
+    protected virtual Task Run(ForwardSolverThread[] fwdSolvers, BackwardSolverThread[] bckSolvers)
+    {
+        return Task.WhenAll([
+            .. fwdSolvers.Select(solver => RunSolverLoop(solver.SolveForwardOneStep)),
+            .. bckSolvers.Select(solver => RunSolverLoop(solver.SolveReverseOneStep)),
+        ]);
+    }
+
+    protected bool Finished => solutionIndicator.commonState != 0 || stopRequested;
+
+    /// <summary>Creates the tables, the queues with the start/end states, and the solver threads (objects).</summary>
+    private (ForwardSolverThread[], BackwardSolverThread[]) Setup()
+    {
+        // Level.DirOffset is static: make sure it belongs to this level (goal room packing creates other levels)
+        Level.DirOffset = [-1, 1, -level.width, level.width];
+
         solutionIndicator = new SolutionIndicator();
 
         forwardVisitedStates = new StateTable(8 << 20);    // 16M slots
         backwardVisitedStates = new StateTableBack(8 << 20);
 
-        statesToProcess = new StatesToProcess();
-        statesToProcessBck = new StatesToProcessBck();
+        statesToProcess = new StatesToProcess(lowestPriorityDetector: UseLowestPriorityDetector);
+        statesToProcessBck = new StatesToProcessBck(lowestPriorityDetector: UseLowestPriorityDetector);
 
-        var fwdSolvers = new ForwardSolverThread[NumSolverThreadsPerSide];
-        var bckSolvers = new BackwardSolverThread[NumSolverThreadsPerSide];
+        var fwdSolvers = new ForwardSolverThread[ForwardThreadCount];
+        var bckSolvers = new BackwardSolverThread[BackwardThreadCount];
 
         // prepare fwd states
         var state = new State(level, level.boxPositions, level.playerPosition);
@@ -105,7 +158,7 @@ public partial class Solver(Level level)
         }, pushDistance);
 
 
-        for (int i = 0; i < NumSolverThreadsPerSide; i++)
+        for (int i = 0; i < fwdSolvers.Length; i++)
             fwdSolvers[i] = new ForwardSolverThread(new State(fwdState), statesToProcess, forwardVisitedStates, backwardVisitedStates, solutionIndicator);
 
         // prepare bck states
@@ -139,13 +192,10 @@ public partial class Solver(Level level)
             bckStates.Add(endState);
         }
 
-        for (int i = 0; i < NumSolverThreadsPerSide; i++)
+        for (int i = 0; i < bckSolvers.Length; i++)
             bckSolvers[i] = new BackwardSolverThread([.. bckStates.Select(s => new State(s))], statesToProcessBck, forwardVisitedStates, backwardVisitedStates, solutionIndicator);
 
-        return Task.WhenAll([
-            .. fwdSolvers.Select(solver => RunSolverLoop(solver.SolveForwardOneStep)),
-            .. bckSolvers.Select(solver => RunSolverLoop(solver.SolveReverseOneStep)),
-        ]);
+        return (fwdSolvers, bckSolvers);
     }
 
     // set when a solver thread fails (or from outside, e.g. out of memory): all solver threads stop
@@ -270,16 +320,30 @@ public partial class Solver(Level level)
         return [..playerPositions];
     }
 
-    public void PrintSolution()
+    /// <summary>
+    /// The solution as a list of push moves in order (Move.BoxPos = the box's position before the push), null if there is none.
+    /// The backward steps are stored as pull moves, but they are replayed as pushes (see WriteReversedSolutionMoves).
+    /// </summary>
+    public List<Move> GetSolutionPushes()
     {
-        if (solutionIndicator.commonState == 0) return;
+        if (solutionIndicator.commonState == 0) return null;
+        var (forwardSteps, backwardSteps) = CollectSolutionSteps();
+        forwardSteps.Reverse();
+        return [.. forwardSteps.Select(s => s.move), .. backwardSteps.Select(s => s.move)];
+    }
 
+    // forwardSteps: from the common state back to the start (reversed order!), backwardSteps: from the common state to an end state
+    private (List<HashState> forwardSteps, List<HashState> backwardSteps) CollectSolutionSteps()
+    {
         var forwardSteps = new List<HashState>();
         var state = solutionIndicator.commonState;
 
         while (state != startStateZ)
         {
             var fromState = forwardVisitedStates[state];
+            // a parent of 0 means the state is missing from the table (the indexer returns an empty slot's default value),
+            // without this check the next lookup (key 0) would match any empty slot and loop forever
+            if (fromState.zHash == 0) throw new InvalidOperationException($"Broken forward chain at state {state:X} after {forwardSteps.Count} steps");
             forwardSteps.Add(fromState);
             state = fromState.zHash;
         }
@@ -290,9 +354,19 @@ public partial class Solver(Level level)
         while (!endStateZs.Contains(state))
         {
             var fromState = /*forwardVisitedStates[state]; */ backwardVisitedStates[state];
+            if (fromState.zHash == 0) throw new InvalidOperationException($"Broken backward chain at state {state:X} after {backwardSteps.Count} steps");
             backwardSteps.Add(fromState);
             state = fromState.zHash;
         }
+        return (forwardSteps, backwardSteps);
+    }
+
+    public void PrintSolution()
+    {
+        if (solutionIndicator.commonState == 0) return;
+
+        var (forwardSteps, backwardSteps) = CollectSolutionSteps();
+        var state = backwardSteps.Count > 0 ? backwardSteps[^1].zHash : solutionIndicator.commonState;
 
         var endIdx = endStateZs.IndexOf(state);
         var bckState = bckStates[endIdx];
@@ -354,11 +428,20 @@ public partial class Solver(Level level)
     /* */
 
 
-    class ForwardSolverThread(State fwdState, StatesToProcess statesToProcess, StateTable forwardVisitedStates, StateTableBack backwardVisitedStates, SolutionIndicator solution)
+    protected class ForwardSolverThread(State fwdState, StatesToProcess statesToProcess, StateTable forwardVisitedStates, StateTableBack backwardVisitedStates, SolutionIndicator solution)
     {
 
         readonly DynamicList<HashState> sourceAncestors = new(100);
         readonly DynamicList<HashState> targetAncestors = new(100);
+        readonly Move[] moves = new Move[fwdState.MaxMoves];   // reused for every expansion, no allocation
+        readonly PICorralPruner piCorral = new(fwdState.Level);
+
+        // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
+        // SolveForwardOneStep). Expanding it next only needs a 1-step MoveStateInto, and saves an Enqueue + Dequeue.
+        bool hasNext = false;
+        ToProcess next;
+
+        public long Expansions;     // states expanded by this thread
 
         public Move MoveStateInto2(State state, ulong targetZHash)
         {
@@ -368,28 +451,64 @@ public partial class Solver(Level level)
         {
             long t0 = 0;
             Prof.Start(ref t0);
-            if (statesToProcess.Count > 0)
+            if (hasNext || statesToProcess.Count > 0)
             {
-                var toProcess = statesToProcess.Dequeue();
+                ToProcess toProcess;
+                if (hasNext)
+                {
+                    toProcess = next;
+                    hasNext = false;
+                }
+                else
+                {
+                    toProcess = statesToProcess.Dequeue();
+                }
                 var pushes = toProcess.distance + 1;
                 ulong stateZHash = toProcess.state;
 
                 if (stateZHash == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
                 Prof.Lap(Prof.T.Dequeue, ref t0);
                 Prof.Inc(Prof.C.Expansions);
+                Expansions++;
+
+                // the best child so far, held back from the queue
+                bool holding = false;
+                ToProcess held = default;
+                int heldPriority = int.MaxValue;
 
                 var lastMove = MoveStateInto2(fwdState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                var moves = fwdState.GetPossiblePushMoves(lastMove).ToArray();
+                // tunnel: only push the same box forward (see the comment at TunnelMacros)
+                bool forced = false;
+                int moveCount = 0;
+                if (TunnelMacros && lastMove.BoxPos != 0)   // (0, 0) = no last move (root)
+                {
+                    var lvl = fwdState.Level;
+                    int dir = lastMove.Direction;
+                    int b = lastMove.NewBoxPos;
+                    if ((!lvl.table[b].has(Cell.Goal) || (lvl.sinkCorridor != null && lvl.sinkCorridor[b]))
+                        && lvl.IsTunnel(b, dir) && lvl.IsTunnel(b + Level.DirOffset[dir], dir))
+                    {
+                        moveCount = fwdState.GetPossiblePushMoves(lastMove, moves, onlyBoxPos: b, onlyDir: dir);
+                        forced = moveCount > 0;
+                        Prof.Inc(forced ? Prof.C.TunnelForced : Prof.C.TunnelFallback);
+                    }
+                }
+                if (!forced)
+                {
+                    moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
+                    if (PICorralPruning) moveCount = piCorral.Prune(fwdState, moves, moveCount);
+                }
                 fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
                 // Console.WriteLine("Processing state...");
                 // fullState.PrintTable();
 
-                foreach (Move move in moves)
+                for (int i = 0; i < moveCount; i++)
                 {
+                    Move move = moves[i];
                     bool applied = fwdState.ApplyPushMove(move);
                     Prof.Lap(Prof.T.ApplyMove, ref t0);
                     if (applied)
@@ -414,10 +533,21 @@ public partial class Solver(Level level)
                             Prof.Lap(Prof.T.Heuristic, ref t0);
                             if (pushDistance < HeuristicDistances.Unreachable)
                             {
-                                statesToProcess.Enqueue(
-                                    new ToProcess { state = newZHash, distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) },
-                                    pushDistance*2 + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox)
-                                );
+                                var item = new ToProcess { state = newZHash, distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) };
+                                int priority = pushDistance*HeuristicWeight + pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+
+                                // hold back the best child, enqueue the rest
+                                if (priority < heldPriority)
+                                {
+                                    if (holding) statesToProcess.Enqueue(held, heldPriority);
+                                    held = item;
+                                    heldPriority = priority;
+                                    holding = true;
+                                }
+                                else
+                                {
+                                    statesToProcess.Enqueue(item, priority);
+                                }
                                 Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
@@ -426,15 +556,42 @@ public partial class Solver(Level level)
                         Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
                 }
+
+                // Expand the best child next, if nothing better is waiting in the queue (lowestPriority is a hint, it can
+                // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
+                if (holding)
+                {
+                    if (forced || heldPriority <= Volatile.Read(ref statesToProcess.lowestPriority) + HoldSlack || statesToProcess.Count == 0)
+                    {
+                        next = held;
+                        hasNext = true;
+                        Prof.Inc(Prof.C.ChildKept);
+                    }
+                    else
+                    {
+                        statesToProcess.Enqueue(held, heldPriority);
+                        Prof.Inc(Prof.C.ChildNotKept);
+                    }
+                    Prof.Lap(Prof.T.Enqueue, ref t0);
+                }
             }
             else Prof.Lap(Prof.T.Idle, ref t0);
         }
     }
 
-    class BackwardSolverThread(State[] bckStates, StatesToProcessBck statesToProcessBck, StateTable forwardVisitedStates, StateTableBack backwardVisitedStates, SolutionIndicator solution)
+    protected class BackwardSolverThread(State[] bckStates, StatesToProcessBck statesToProcessBck, StateTable forwardVisitedStates, StateTableBack backwardVisitedStates, SolutionIndicator solution)
     {
         readonly DynamicList<HashState> sourceAncestors = new(100);
         readonly DynamicList<HashState> targetAncestors = new(100);
+        readonly Move[] moves = new Move[bckStates[0].MaxMoves];   // reused for every expansion, no allocation
+        readonly PICorralPruner piCorral = new(bckStates[0].Level);
+
+        // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
+        // SolveReverseOneStep). Expanding it next only needs a 1-step MoveStateInto, and saves an Enqueue + Dequeue.
+        bool hasNext = false;
+        ToProcessBck next;
+
+        public long Expansions;     // states expanded by this thread
 
         public Move MoveStateInto2(State state, ulong targetZHash)
         {
@@ -444,27 +601,58 @@ public partial class Solver(Level level)
         {
             long t0 = 0;
             Prof.Start(ref t0);
-            if (statesToProcessBck.Count > 0)
+            if (hasNext || statesToProcessBck.Count > 0)
             {
-                var toProcess = statesToProcessBck.Dequeue();
+                ToProcessBck toProcess;
+                if (hasNext)
+                {
+                    toProcess = next;
+                    hasNext = false;
+                }
+                else
+                {
+                    toProcess = statesToProcessBck.Dequeue();
+                }
                 var pulls = toProcess.distance + 1;
                 ulong stateZHash = toProcess.state;
 
                 if (stateZHash == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
                 Prof.Lap(Prof.T.Dequeue, ref t0);
                 Prof.Inc(Prof.C.Expansions);
+                Expansions++;
+
+                // the best child so far, held back from the queue
+                bool holding = false;
+                ToProcessBck held = default;
+                int heldPriority = int.MaxValue;
 
                 var bckState = bckStates[toProcess.bckStateIdx];
                 var lastMove = MoveStateInto2(bckState, stateZHash);
                 Prof.Lap(Prof.T.MoveStateInto, ref t0);
 
-                var moves = bckState.GetPossiblePullMoves(lastMove).ToArray();
+                // tunnel: only pull the same box further (see the comment at TunnelMacros)
+                bool forced = false;
+                int moveCount = 0;
+                if (TunnelMacros && lastMove.BoxPos != 0)   // (0, 0) = no last move (root)
+                {
+                    var lvl = bckState.Level;
+                    int dir = lastMove.Direction;
+                    int b = lastMove.BoxPos;                  // a pull's BoxPos is the box's new (= current) position
+                    int next = b - Level.DirOffset[dir];      // the pull moves the box by -DirOffset[dir]
+                    if (!lvl.table[b].has(Cell.Box) && lvl.IsTunnel(b, dir) && lvl.IsTunnel(next, dir))
+                    {
+                        moveCount = bckState.GetPossiblePullMoves(lastMove, moves, onlyBoxPos: b, onlyDir: dir);
+                        forced = moveCount > 0;
+                        Prof.Inc(forced ? Prof.C.TunnelForced : Prof.C.TunnelFallback);
+                    }
+                }
+                if (!forced) moveCount = bckState.GetPossiblePullMoves(lastMove, moves);
                 bckState.SaveReachable();   // the parent's table is valid here, restore it after each child
                 Prof.Lap(Prof.T.GenMoves, ref t0);
 
-                foreach (Move m in moves)
+                for (int i = 0; i < moveCount; i++)
                 {
-                    var move = m;
+                    Move move = moves[i];
                     bool applied = bckState.ApplyPullMove(move);
                     Prof.Lap(Prof.T.ApplyMove, ref t0);
                     if (applied)
@@ -474,7 +662,10 @@ public partial class Solver(Level level)
                         Prof.Lap(Prof.T.ZHash, ref t0);
 
                         // move.BackwardStateBit = true;
-                        bool added = backwardVisitedStates.TryAdd(newZHash, (stateZHash, move));
+                        // the forward search wouldn't push this box from the new state (PI-corral): not needed as a predecessor
+                        bool allowed = !PICorralPruningBackward || piCorral.Allows(bckState, move.BoxPos);
+                        if (!allowed) Prof.Inc(Prof.C.PICorralBackwardPruned);
+                        bool added = allowed && backwardVisitedStates.TryAdd(newZHash, (stateZHash, move));
                         Prof.Lap(Prof.T.VisitedTryAdd, ref t0);
                         if (added)
                         {
@@ -489,16 +680,45 @@ public partial class Solver(Level level)
                             Prof.Lap(Prof.T.Heuristic, ref t0);
                             if (pullDistance < HeuristicDistances.Unreachable)
                             {
-                                statesToProcessBck.Enqueue(
-                                    new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) },
-                                    pullDistance*2 + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox)
-                                );
+                                var item = new ToProcessBck { state = newZHash, bckStateIdx = toProcess.bckStateIdx, distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox) };
+                                int priority = pullDistance*HeuristicWeight + pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+
+                                // hold back the best child, enqueue the rest
+                                if (priority < heldPriority)
+                                {
+                                    if (holding) statesToProcessBck.Enqueue(held, heldPriority);
+                                    held = item;
+                                    heldPriority = priority;
+                                    holding = true;
+                                }
+                                else
+                                {
+                                    statesToProcessBck.Enqueue(item, priority);
+                                }
                                 Prof.Lap(Prof.T.Enqueue, ref t0);
                             }
                         }
                         bckState.UndoMoveRestoreReachable(move, pull: false);
                         Prof.Lap(Prof.T.RevertMove, ref t0);
                     }
+                }
+
+                // Expand the best child next, if nothing better is waiting in the queue (lowestPriority is a hint, it can
+                // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
+                if (holding)
+                {
+                    if (forced || heldPriority <= Volatile.Read(ref statesToProcessBck.lowestPriority) + HoldSlack || statesToProcessBck.Count == 0)
+                    {
+                        next = held;
+                        hasNext = true;
+                        Prof.Inc(Prof.C.ChildKept);
+                    }
+                    else
+                    {
+                        statesToProcessBck.Enqueue(held, heldPriority);
+                        Prof.Inc(Prof.C.ChildNotKept);
+                    }
+                    Prof.Lap(Prof.T.Enqueue, ref t0);
                 }
             }
             else Prof.Lap(Prof.T.Idle, ref t0);

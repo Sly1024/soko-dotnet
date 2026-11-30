@@ -356,6 +356,55 @@ public class PlayerReachable
             if (!level.table[blockedBoxes[i]].has(Cell.Goal)) return true;
         }
 
+        // all frozen boxes are on goals - but they are walls from now on, they may cut off other boxes from all free goals
+        return FrozenBoxesCutOffOtherBoxes(push: true);
+    }
+
+    // "Deadlock due to frozen boxes": the frozen boxes (markedPositions) are treated as walls. A reverse search from the
+    // targets that are not occupied by a frozen box finds the cells from which a box can still reach such a target (other
+    // boxes are ignored). Any other box outside these cells can never reach a target: deadlock.
+    // Forward search: pushes to goals. Backward search: pulls to the initial box positions.
+    // Only runs when a move freezes boxes on targets, which is rare.
+    private int[] liveMark;
+    private int liveStamp;
+    private int[] liveStack;
+    private bool FrozenBoxesCutOffOtherBoxes(bool push)
+    {
+        liveMark ??= new int[table.Length];
+        liveStack ??= new int[table.Length];
+        if (++liveStamp == int.MaxValue) { Array.Clear(liveMark); liveStamp = 1; }
+
+        int w = width;
+        int sp = 0;
+        foreach (var g in push ? level.goalPositions : level.boxPositions)
+        {
+            if (markedPositions.IsMarked(g)) continue;
+            liveMark[g] = liveStamp;
+            liveStack[sp++] = g;
+        }
+        while (sp > 0)
+        {
+            int y = liveStack[--sp];
+            // push: a box arrives at y from x = y - d, pushed by a player at x - d
+            // pull: a box arrives at y from x = y + d, pulled by a player who walks from y to y - d
+            foreach (var d in (ReadOnlySpan<int>)[-1, 1, -w, w])
+            {
+                int x = push ? y - d : y + d, p = push ? x - d : y - d;
+                if (liveMark[x] == liveStamp || table[x] == WALL || markedPositions.IsMarked(x)) continue;
+                if (table[p] == WALL || markedPositions.IsMarked(p)) continue;
+                liveMark[x] = liveStamp;
+                liveStack[sp++] = x;
+            }
+        }
+
+        for (int i = 0; i < table.Length; i++)
+        {
+            if (table[i] == BOX && !markedPositions.IsMarked(i) && liveMark[i] != liveStamp)
+            {
+                Prof.Inc(Prof.C.DeadlockFrozenCutOff);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -411,7 +460,8 @@ public class PlayerReachable
             if (!level.table[blockedBoxes[i]].has(Cell.Box)) return true;
         }
 
-        return false;
+        // all frozen boxes are on initial box positions, but they may cut off other boxes from all free initial positions
+        return FrozenBoxesCutOffOtherBoxes(push: false);
     }
 
     // if this returns false, we need the participating boxes to be marked!

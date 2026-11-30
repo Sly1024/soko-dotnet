@@ -1,33 +1,33 @@
 using System;
 using System.Text;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using soko.Collections;
 
 namespace soko;
 
-public class State
+public class State(Level level, int[] initialBoxPositions, int initialPlayerPosition)
 {
-    readonly Level level;
-    readonly BoxPositions boxPositions;
-    readonly int initialPlayerPosition;
-    ulong boxZhash;
+    readonly Level level = level;
+    readonly BoxPositions boxPositions = new(level.table.Length, initialBoxPositions);
+    readonly int initialPlayerPosition = initialPlayerPosition;
+    ulong boxZhash = level.GetZHashForBoxes(initialBoxPositions);
 
-    public PlayerReachable reachable;
-    public PlayerReachable prevReachable;
-    private HeuristicDistanceComputer hdComputer;
+    public PlayerReachable reachable = new(level, initialBoxPositions, initialPlayerPosition);
+    public Level Level => level;
+    /// <summary>the current box positions (don't modify)</summary>
+    public int[] BoxList => boxPositions.list;
 
-    public State(Level level, int[] initialBoxPositions, int initialPlayerPosition)
-    {
-        this.level = level;
-        boxPositions = new(level.table.Length, initialBoxPositions);
-        this.initialPlayerPosition = initialPlayerPosition;
-        boxZhash = level.GetZHashForBoxes(initialBoxPositions);
-        reachable = new(level, initialBoxPositions, initialPlayerPosition);
-        prevReachable = new(level, initialBoxPositions, initialPlayerPosition);
-        hdComputer = new HeuristicDistanceComputer(level);
-    }
+    // EXPERIMENT: isSameBoxAsBefore for pushes. The old detection only recognizes the same box if the cell beyond it
+    // is reachable (IsBoxOtherSideReachable), otherwise the push gets PunishNotSameBox. That looks like a bug, but the
+    // "fixed" version is much slower on bigger levels (orig_3: 6s -> >90s/out of memory, orig_43: ~1min -> 2.5min),
+    // while some small levels improve. PunishNotSameBox was tuned with the old behaviour. Set SOKO_NEW_SAMEBOX to try the fix.
+    public static readonly bool SameBoxOld = System.Environment.GetEnvironmentVariable("SOKO_NEW_SAMEBOX") == null;
+    public PlayerReachable prevReachable = new(level, initialBoxPositions, initialPlayerPosition);
+    private readonly HeuristicDistanceComputer hdComputer = new(level);
 
     // copy ctor
+
     public State(State other): this(other.level, other.boxPositions.ToArray(), other.initialPlayerPosition)
     {
     }
@@ -41,9 +41,18 @@ public class State
     //     return moves.FinishAddRange();
     // }
 
-    public IEnumerable<Move> GetPossiblePushMoves(Move cameFrom)
+    /// <summary>Upper bound of the possible moves (4 directions for each box), the size the move buffer needs</summary>
+    public int MaxMoves => boxPositions.list.Length * 4;
+
+    /// <summary>
+    /// Writes the possible push moves into `moves` (at least MaxMoves long).
+    /// With onlyBoxPos/onlyDir only that single move is checked (tunnel continuation), instead of all boxes and directions.
+    /// </summary>
+    /// <returns>the number of moves written</returns>
+    public int GetPossiblePushMoves(Move cameFrom, Move[] moves, int onlyBoxPos = -1, int onlyDir = -1)
     {
         reachable.CalculateReachableMap();
+        int count = 0;
 
         int cameFromOffset = 0;
         int cameFromBoxPos = 0;
@@ -75,29 +84,45 @@ public class State
         }
 
 
+        // where the box moved by `cameFrom` is now (for the root, cameFrom = (0, 0) => -1, matches no box).
+        // NOTE: this must not depend on IsBoxOtherSideReachable (cameFromOffset is 0 when that's false)
+        int sameBoxPos = SameBoxOld ? cameFrom.BoxPos + cameFromOffset : cameFrom.BoxPos + Level.DirOffset[cameFrom.Direction];
+
+        if (onlyBoxPos >= 0)
+        {
+            TryAddPushMove(moves, ref count, onlyBoxPos, onlyDir, sameBoxPos, cameFromBoxPos, cameFromOffset);
+            return count;
+        }
+
         foreach (var boxPos in boxPositions.list)
         {
             for (var dir = 0; dir < 4; dir++)
             {
-                var offset = Level.DirOffset[dir];
-                if (reachable[boxPos - offset])
-                {
-                    // if IsBoxOtherSideReachable == false, cameFromBoxPos==0, so this will quickly fail
-                    if (boxPos == cameFromBoxPos && offset == -cameFromOffset)
-                    {
-                        // this is the move that basically undoes the move `cameFrom`, so we don't need to check it, the resulting state is 
-                        // from where we got to the current state
-                        continue;
-                    }
-
-                    if (!reachable.Blocked(boxPos + offset) && !level.pushDeadCells[boxPos + offset])
-                    {
-                        yield return (boxPos, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos + cameFromOffset);
-                    }
-                }
+                TryAddPushMove(moves, ref count, boxPos, dir, sameBoxPos, cameFromBoxPos, cameFromOffset);
             }
         }
 
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TryAddPushMove(Move[] moves, ref int count, int boxPos, int dir, int sameBoxPos, int cameFromBoxPos, int cameFromOffset)
+    {
+        var offset = Level.DirOffset[dir];
+        if (!reachable[boxPos - offset]) return;
+
+        // if IsBoxOtherSideReachable == false, cameFromBoxPos==0, so this will quickly fail
+        if (boxPos == cameFromBoxPos && offset == -cameFromOffset)
+        {
+            // this is the move that basically undoes the move `cameFrom`, so we don't need to check it, the resulting state is 
+            // from where we got to the current state
+            return;
+        }
+
+        if (!reachable.Blocked(boxPos + offset) && !level.pushDeadCells[boxPos + offset])
+        {
+            moves[count++] = (boxPos, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == sameBoxPos);
+        }
     }
     
     // public int InsertPossiblePullMovesInto(MoveRanges moves, Move cameFrom)
@@ -108,9 +133,16 @@ public class State
 
     //     return moves.FinishAddRange();
     // }
-    public IEnumerable<Move> GetPossiblePullMoves(Move cameFrom)
+    /// <summary>
+    /// Writes the possible pull moves into `moves` (at least MaxMoves long).
+    /// With onlyBoxPos/onlyDir only that single move is checked (tunnel continuation), instead of all boxes and directions.
+    /// onlyBoxPos is the box's CURRENT position (a pull move's BoxPos is the position after the pull).
+    /// </summary>
+    /// <returns>the number of moves written</returns>
+    public int GetPossiblePullMoves(Move cameFrom, Move[] moves, int onlyBoxPos = -1, int onlyDir = -1)
     {
         reachable.CalculateReachableMap();
+        int count = 0;
 
         int cameFromOffset = 0;
         int cameFromBoxPos = 0;
@@ -122,26 +154,39 @@ public class State
             cameFromBoxPos = cameFrom.BoxPos;
         }
 
+        if (onlyBoxPos >= 0)
+        {
+            TryAddPullMove(moves, ref count, onlyBoxPos, onlyDir, cameFrom, cameFromBoxPos, cameFromOffset);
+            return count;
+        }
+
         foreach (var boxPos in boxPositions.list)
         {
             for (var dir = 0; dir < 4; dir++)
             {
-                var offset = Level.DirOffset[dir];
-                if (reachable[boxPos - offset])
-                {
-                    // if IsBoxOtherSideReachable == false, cameFromBoxPos==0, so this will quickly fail
-                    if (boxPos == cameFromBoxPos && offset == -cameFromOffset)
-                    {
-                        // this is the move that basically undoes the move `cameFrom`, so we don't need to check it, the resulting state is 
-                        // from where we got to the current state
-                        continue;
-                    }
-                    if (!reachable.Blocked(boxPos - 2 * offset) && !level.pullDeadCells[boxPos - offset])
-                    {
-                        yield return (boxPos - offset, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos);
-                    }
-                }
+                TryAddPullMove(moves, ref count, boxPos, dir, cameFrom, cameFromBoxPos, cameFromOffset);
             }
+        }
+
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TryAddPullMove(Move[] moves, ref int count, int boxPos, int dir, Move cameFrom, int cameFromBoxPos, int cameFromOffset)
+    {
+        var offset = Level.DirOffset[dir];
+        if (!reachable[boxPos - offset]) return;
+
+        // if IsBoxOtherSideReachable == false, cameFromBoxPos==0, so this will quickly fail
+        if (boxPos == cameFromBoxPos && offset == -cameFromOffset)
+        {
+            // this is the move that basically undoes the move `cameFrom`, so we don't need to check it, the resulting state is 
+            // from where we got to the current state
+            return;
+        }
+        if (!reachable.Blocked(boxPos - 2 * offset) && !level.pullDeadCells[boxPos - offset])
+        {
+            moves[count++] = (boxPos - offset, dir, otherSideReachable: reachable[boxPos + offset], isSameBoxAsBefore: boxPos == cameFrom.BoxPos);
         }
     }
 
