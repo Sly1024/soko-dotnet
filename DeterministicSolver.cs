@@ -9,8 +9,8 @@ namespace soko;
 /// one expansion each, in a single task. The same level always gives the same search, so the number of expanded states is
 /// an exact, reproducible metric for comparing changes to the search (one run instead of many noisy ones).
 ///
-/// Everything else is already deterministic: the Zobrist bitstrings use a fixed seed, the buckets are FIFO, the PI-corral
-/// detection scans the cells in order. The nondeterminism of the normal solver comes only from the threads (dequeue order,
+/// Everything else is already deterministic: the Zobrist bitstrings use a fixed seed, the order of a bucket only depends
+/// on the order of its pushes and pops, the PI-corral detection scans the cells in order. The nondeterminism of the normal solver comes only from the threads (dequeue order,
 /// which thread's TryAdd wins and so which parent is stored, a temporarily stale lowestPriority, when the frontiers meet).
 /// With a single thread the concurrent collections behave like plain ones and lowestPriority is always exact, so the
 /// background thread that corrects it isn't started.

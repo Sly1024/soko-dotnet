@@ -1,12 +1,25 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace soko.Collections;
 
+/// <summary>
+/// Bucket type: the approximately-LIFO hybrid bucket (default, ring size K = SOKO_HYBRID or 32), or the plain FIFO queue
+/// (SOKO_FIFO_BUCKETS, for comparisons). See README Phase 18.
+/// </summary>
+public static class BucketConfig
+{
+    public static readonly bool Fifo = Environment.GetEnvironmentVariable("SOKO_FIFO_BUCKETS") != null;
+    public static readonly int RingSize = int.TryParse(Environment.GetEnvironmentVariable("SOKO_HYBRID"), out var k) ? k : ConcurrentHybridBucket<int>.DefaultRingSize;
+    public static string Describe => Fifo ? "FIFO" : $"hybrid K={RingSize}";
+}
+
 public class ConcurrentBucketedPriorityQueue<T>
 {
-    public readonly ConcurrentAutoCreateList<ConcurrentExpandingQueue<T>> buckets;
+    public readonly ConcurrentAutoCreateList<IBucket<T>> buckets;
     public int lowestPriority;
+
     private int count = 0;
 
     /// <param name="lowestPriorityDetector">
@@ -14,7 +27,9 @@ public class ConcurrentBucketedPriorityQueue<T>
     /// </param>
     public ConcurrentBucketedPriorityQueue(int initialMaxPriority = 100, bool lowestPriorityDetector = true)
     {
-        buckets = new(initialMaxPriority, () => new ConcurrentExpandingQueue<T>());
+        buckets = BucketConfig.Fifo
+            ? new(initialMaxPriority, () => new ConcurrentExpandingQueue<T>())
+            : new(initialMaxPriority, () => new ConcurrentHybridBucket<T>(BucketConfig.RingSize));
         lowestPriority = initialMaxPriority;
         if (lowestPriorityDetector) Task.Factory.StartNew(LowestPriorityDetector, TaskCreationOptions.LongRunning);
     }

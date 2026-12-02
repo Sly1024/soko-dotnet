@@ -89,7 +89,7 @@ class Program
 
         unsafe
         {
-            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}");
+            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}, buckets: {Collections.BucketConfig.Describe}");
         }
 
         watch = new Stopwatch();

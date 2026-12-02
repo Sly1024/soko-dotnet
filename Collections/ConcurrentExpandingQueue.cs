@@ -3,7 +3,7 @@ using System.Threading;
 namespace soko.Collections;
 
 
-public class ConcurrentExpandingQueue<T>
+public class ConcurrentExpandingQueue<T> : IBucket<T>
 {
     private T[] _buffer;
 

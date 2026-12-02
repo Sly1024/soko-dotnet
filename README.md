@@ -979,7 +979,8 @@ The multi-threaded search is different on every run (`orig_43` visited anywhere 
 so comparing two versions of the search needed many runs. All of that nondeterminism comes from the threads: which
 thread dequeues which state, whose `TryAdd` wins (and so which parent - and "last move" - is stored), a temporarily
 stale `lowestPriority`, and when the two frontiers happen to meet. Everything else is already deterministic: the Zobrist
-bitstrings use a fixed seed, the buckets are FIFO, the PI-corral detection scans the cells in order.
+bitstrings use a fixed seed, the buckets are FIFO (since Phase 18: approximately LIFO, still only depending on the
+order of pushes and pops), the PI-corral detection scans the cells in order.
 
 `soko.exe level.sok --deterministic` uses `DeterministicSolver`, a subclass of `Solver`: one forward and one backward
 solver object, alternating one expansion each, in a single task. With one thread the concurrent collections behave like
@@ -1027,3 +1028,93 @@ measurement decides. Measured with the deterministic mode (Phase 16), one run pe
 In the normal multi-threaded mode `orig_43` takes **1.4-2.0s** instead of 2.9-3.5s, and `orig_4` was solved in 1:23 (the
 run without linear conflicts ran out of memory this time - its run time varies a lot). On by default,
 `SOKO_NO_LINEAR_CONFLICTS` turns it off.
+
+
+## Phase 18 - Approximately LIFO buckets (Claude)
+
+### Where it started: the tree walk
+The queue only stores a state's hash, and `MoveStateInto` walks the search tree from the current state to the next one
+(up to the common ancestor, then down). On `orig_43` that's 22.6 steps per expansion and 17% of the time - every step is
+a dependent hash table lookup, a cache miss on big tables. The idea was better locality: inside a priority bucket the
+oldest state comes out first (FIFO), usually from a far away branch. LIFO would pop the newest one, often a sibling or
+child of the state just expanded.
+
+Measured in deterministic mode (Phase 16), the walk did *not* get shorter (`orig_43`: 11.1 vs. 11.2 steps per expansion)
+- the newest entry at the lowest priority is usually not near the current state either. But the search itself changed a
+lot: among equally good states LIFO continues the line the search is on (depth-first among ties) instead of going back
+to an old one.
+
+| Level       | FIFO      | LIFO      |
+|-------------|----------:|----------:|
+| orig_43     | 4,681,641 | 1,432,953 (-69%) |
+| orig_3      | 35,309    | 16,752 (-53%) |
+| reddit01    | 3,478     | 1,868 (-46%) |
+| orig_2      | 19,075    | 15,337 (-20%) |
+| orig_17     | 200,968   | 214,884 (+7%) |
+| autosoko_15 | 586       | 666 (+14%) |
+| 14 small levels | | within a few % |
+
+(deterministic expansions; orig_2 and orig_3 with goal room packing, unlike the `--no-goal-room` rows in Phases 16-17)
+
+### A concurrent LIFO
+The FIFO bucket (`ConcurrentExpandingQueue`) is lock-free and keeps pushers and poppers apart: enqueuers work at the tail
+(reserve a slot with a CAS, write it, commit in order), dequeuers at the head (read the item, then claim it with a CAS).
+A slot is only reused after a full round of the ring. A stack has neither property: pushes and pops use the same end,
+and a slot is reused immediately (a pop has claimed slot k but not read it yet, a push claims k again and overwrites it;
+reading before claiming has the ABA problem instead). What was tried:
+* a `lock` around a plain array stack: correct and no measurable contention, but not lock-free like the other collections.
+* lock-free, with a state per slot (EMPTY - WRITING - FULL - READING, CAS on the state): correct (stress tested), but
+  +4 bytes per item (+33% for the forward queue's 12-byte items) - and memory is what limits the hard levels.
+* one 64-bit word with top + number of active pushes + number of active pops: no extra memory, but pushes and pops can
+  never run at the same time, and a steady stream of one kind can starve the other.
+* the state hidden in the item's `distance` field: no extra memory and pushes/pops run concurrently, but every push
+  followed by a pop still meets on the same slot - inherent to a stack.
+
+### The hybrid bucket
+The solution (designed in discussion with the author): a long LIFO with a little FIFO at the end. Pushes and pops only use a
+small FIFO ring of K = 32 items, exactly like `ConcurrentExpandingQueue` (so pushers and poppers keep working at
+different ends). When the ring is full, its oldest half moves to the stack; when it's empty, the newest half batch of the
+stack moves back. The stack and the ring share one array, the ring is simply the K slots after the stack:
+
+    buffer: [ stack: 0 .. top ) [ ring: top .. top+K ) [ free ... ]
+
+* **spill** (ring full): rotate the ring in place into push order, then `top += K/2`. The oldest 16 items are now the top
+  of the stack, the newest 16 the start of the new ring. The array doubles if the new ring wouldn't fit.
+* **refill** (ring empty): reverse the top `m = min(16, top)` stack items in place (the newest first), `top -= m`.
+* both under the exclusive (write) lock, like a resize - once per 16 net pushes or pops of a bucket, at most 32 items
+  moved in place. No extra memory per item, the fast path is the FIFO's CAS code unchanged.
+
+Items come out newest first, in batches of 16 ("LIFO in batches"), FIFO within the ring. The rotate/reverse matters: the
+first version took the physical halves (no copying at all), and `orig_43` needed 2.7M expansions instead of 635K. The
+details (sequence numbers, the order of the writes that keeps the lock-free `ReservedCount` hint from reading 0 for a
+non-empty bucket) are in the comment of `Collections/ConcurrentHybridBucket.cs`.
+
+The ring size, deterministic expansions:
+
+| Level       | FIFO      | LIFO      | K=16      | **K=32**  | K=64      | K=256     |
+|-------------|----------:|----------:|----------:|----------:|----------:|----------:|
+| orig_43     | 4,681,641 | 1,432,953 | 635,013   | **635,291** | 637,467 | 5,017,791 |
+| orig_3      | 35,309    | 16,752    | 30,158    | 30,524    | 31,522    | 35,444    |
+| orig_17     | 200,968   | 214,884   | 216,604   | 210,216   | 214,408   | 215,268   |
+| orig_2      | 19,075    | 15,337    | 10,294    | 10,264    | 10,450    | 10,428    |
+| reddit01    | 3,478     | 1,868     | 1,918     | 1,916     | 1,926     | 3,478     |
+| autosoko_15 | 586       | 666       | 1,146     | 1,150     | 586       | 586       |
+
+K=16..64 are nearly the same, K=256 behaves like FIFO (small buckets never fill the ring). In the normal mode
+(12 threads, 5 runs, median and range):
+
+| Level   | FIFO              | hybrid K=32           |
+|---------|-------------------|-----------------------|
+| orig_43 | 1.99s (1.87-2.35) | **0.78s** (0.72-1.60) |
+| orig_3  | 0.24s (0.17-0.28) | 0.16s (0.13-0.21)     |
+| orig_17 | 0.48s (0.43-0.58) | 0.44s (0.36-0.54)     |
+| orig_2  | 0.16s (0.15-0.18) | 0.15s (0.15-0.20)     |
+| orig_4  | >4:00, 1:39, >4:00 | **1:42, 0:27, 1:04** |
+
+Tested with a stress test (12 threads on one bucket, K = 2..64, mixed bursts of pushes and pops: every item exactly
+once, `ReservedCount` always in range), single-threaded random sequences (exact count after every operation) and a
+LIFO check (push N, pop N: every item within K of its perfect LIFO position). Deterministic mode gives exactly the same
+expansions as a single-threaded simulation of the same order.
+
+The hybrid bucket is the default; `SOKO_FIFO_BUCKETS=1` switches back to the FIFO buckets, `SOKO_HYBRID=K` sets the ring
+size (a power of two). The first output line shows which one is used (`buckets: hybrid K=32`).
