@@ -953,6 +953,18 @@ side of a bidirectional search can be counterproductive. It's implemented (`PICo
 * **Incremental matching** (warm start from the parent's assignment for each child): doesn't pay with this architecture -
   the parent's matching isn't stored, and computing it once per expansion costs about as much as the warm starts save
   (~1.7 heuristic calls per expansion).
+* **Tied-minimum fast path**: if the boxes' cheapest goals collide, try a perfect matching that uses only each box's
+  minimum-cost goals (ties included, Kuhn's augmenting paths); it costs exactly the sum of the row minima, so it's optimal.
+  Correct (verified against LAPJV), but it fires in only 0.1% (orig_43) to 12% (autosoko_15) of the heuristic calls: a
+  collision is almost always two boxes with the same *unique* nearest goal, not a tie. LAPJV's cheap phases already resolve
+  ties, ~15% of its calls on orig_43 need no shortest augmenting path (2.3 free rows on average in the rest). Not kept.
+* **Dual bound instead of the shortest augmenting paths**: after LAPJV's cheap phases, `Σv + Σ_i min_j(c_ij - v_j)` is a
+  valid lower bound for any `v` (weak duality), so the last phase could be skipped. Verified (never above the exact value,
+  no missed deadlocks), but loose: 15 pushes below the optimum on average on orig_43 (13 on orig_3). The free rows are the
+  boxes whose cheap goals are taken, and the bound charges them as if there were no conflict - resolving it is exactly what
+  the augmenting paths compute. No linear conflicts either (no complete assignment). Deterministic expansions: orig_43 +31%,
+  orig_3 +87%, orig_17 +60%, autosoko_15 +85%; orig_2 -17% and reddit01 -45% only because of the missing linear conflicts.
+  Not kept.
 * **PI-corral allocation**: the merged-corral list is reused (gen-0 GCs per orig_43 run: 35 -> 3).
 * **Uneven thread split** (orig_13's backward search explores ~2x more states than the forward one): 9 forward + 3 backward threads ran out of memory after 3:06, 3 + 9 after 0:55. 6 + 6 stays.
 

@@ -83,7 +83,9 @@ public class HeuristicDistanceComputer
         }
 
         int n = 0, m = 0;
+        // only boxes that are not on a target
         foreach (var boxPos in boxPositions) if (!level.table[boxPos].has(onTargetFlag)) rowBox[++n] = boxPos;
+        // only targets that are not occupied by a box
         for (int t = 0; t < numBoxes; t++) if (rTable[targets[t]] != PlayerReachable.BOX) colTarget[++m] = t;
         if (n == 0) return 0;
         if (n != m) return GetGreedyDistance(boxPositions, reachable, push);     // shouldn't happen
@@ -268,6 +270,7 @@ public class HeuristicDistanceComputer
             }
         }
         // augment the remaining free rows (shortest augmenting paths)
+        if (numfree > 0) { Prof.Inc(Prof.C.LapjvAugmented); Prof.Inc(Prof.C.LapjvAugmentedRows, numfree); }
         for (int f = 0; f < numfree; f++)
         {
             int freerow = free[f];
