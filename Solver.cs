@@ -33,13 +33,33 @@ public struct ToProcess
     // public int moveIdx;
     public int distance;
 }
+/// <summary>
+/// A backward queue entry: 12 bytes (like ToProcess) instead of 16 - the distance and the end state index share one uint.
+/// </summary>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct ToProcessBck
 {
+    public const int MaxDistance = (1 << 24) - 1;   // g (pulls + same-box penalties) stays below ~2000 in practice
+    public const int MaxBckStates = 1 << 8;         // end states = player areas of the solved position (1-8 in our levels)
+
     public ulong state;
-    // public int moveIdx;
-    public int distance;
-    public byte bckStateIdx;
+    private uint packed;                            // distance << 8 | bckStateIdx
+
+    public int distance
+    {
+        readonly get => (int)(packed >> 8);
+        init
+        {
+            if ((uint)value > MaxDistance) throw new OverflowException($"ToProcessBck.distance out of range: {value}");
+            packed = (packed & 0xFF) | ((uint)value << 8);
+        }
+    }
+
+    public byte bckStateIdx
+    {
+        readonly get => (byte)packed;
+        init => packed = (packed & ~0xFFu) | value;
+    }
 }
 
 public class SolutionIndicator
@@ -166,6 +186,8 @@ public partial class Solver(Level level)
         bckStates = [];
 
         var endPlayerPositions = GenerateEndPlayerPositions();
+        if (endPlayerPositions.Length > ToProcessBck.MaxBckStates)
+            throw new InvalidOperationException($"Too many end states ({endPlayerPositions.Length}), at most {ToProcessBck.MaxBckStates} fit in ToProcessBck");
         foreach (var endPlayerPos in endPlayerPositions)
         {
             var endState = new State(level, level.goalPositions, endPlayerPos);
