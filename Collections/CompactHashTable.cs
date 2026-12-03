@@ -145,6 +145,30 @@ public class CompactHashTable<TValue>
         return _table.keys[FindKeyOrEmpty(_table, key)] == key;
     }
 
+    public bool TryGetValue(ulong key, out TValue value)
+    {
+        var _table = table;
+        int idx = FindKeyOrEmpty(_table, key);
+        // the key is published after the value (and FindKeyOrEmpty reads it with Volatile.Read), so the value is valid
+        if (_table.keys[idx] == key) { value = _table.values[idx]; return true; }
+        value = default;
+        return false;
+    }
+
+    /// <summary>
+    /// All entries. Only call it while no other thread inserts (e.g. under an outer lock), otherwise entries being
+    /// inserted may be missed.
+    /// </summary>
+    public System.Collections.Generic.IEnumerable<(ulong key, TValue value)> Entries()
+    {
+        var _table = table;
+        for (int i = 0; i < _table.keys.Length; i++)
+        {
+            var key = _table.keys[i];
+            if (key >= MIN_SAFE_KEY) yield return (key, _table.values[i]);
+        }
+    }
+
     /// <summary>
     /// Only use with known keys, otherwise this may return invalid values.
     /// </summary>

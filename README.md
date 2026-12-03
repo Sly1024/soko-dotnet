@@ -1192,6 +1192,65 @@ encodes player cells reachable from the start, so these areas are now skipped.
 The rank must fit in 128 bits (`UInt128`): 19 of the new test levels (`levels/<pack>/`) need 133-389 bits (34-162
 boxes on 149-405 box cells, mostly Sasquatch II/III) and are rejected with "Level too big for the state encoding".
 
+## Phase 20 - Quotient hash table: 8 bytes per visited state (Claude)
+The visited tables stored a 64-bit key and a 16-bit move per slot: 10 bytes. `QuotientHashTable` stores both
+in a single `ulong`, without losing any key bits. The idea (from the author): a key can
+only be in a few slots, all of them computed from the key's bits, so the slot index itself tells us some of those bits.
+
+With a table of 2^s slots, b1 = key bits [0, s), b2 = bits [s, 2s). A key is tried in 4 windows of 8 slots, starting at
+b1, b2, b1 ^ b2 and (b1 + b2) mod 2^s, and goes into the first empty slot. The slot holds:
+
+| Bits  | Content                                                                                              |
+|-------|------------------------------------------------------------------------------------------------------|
+| 0-15  | the move                                                                                             |
+| 16-17 | the phase (which window)                                                                             |
+| 18-20 | the offset in the window (slot = home + offset)                                                      |
+| 21-63 | the key bits the home index doesn't give: phase 0 stores key >> s, the others b1 and bits [2s, 64)   |
+
+That's 64 - s stored key bits, they fit if s >= 21 (minimum table: 2M slots). Given the slot index, the home is
+index - offset, and b2 can be computed from the home and b1 in every phase (b2 = home, home ^ b1, home - b1). So the
+full key can be rebuilt, the comparison is exact: no extra false matches. A lookup computes, for each slot of the key's
+windows, the entry the key would have there (without the move), and compares it with the slot.
+
+A slot of 0 means empty. An entry can only be 0 in phase 0 with offset 0, move 0 and key >> s == 0, so
+`State.GetZHash` now guarantees that the upper 32 bits of a hash are never all 0 (instead of avoiding 0 and 1).
+
+Slots never become empty again and every key tries the same slots in the same order, so the first empty slot on the way
+means the key is absent. An insert is a single CAS of the whole entry, no more LOCKED state and key-then-value publishing.
+
+**Overflow stash.** Without an unbounded probe, an insert fails when all 32 slots of a key are taken. Simulated with
+random keys up to load 0.9: 1.6% of the inserts with 3 windows, 0.7% with 4, 0.34% with 5 (each window halves it, so we
+stopped at 4). Measured on the real table: **0.61%** at load 0.9. Those keys go into a stash: a `CompactHashTable<ushort>`
+(full key + move, 10 bytes per slot), part of the same `Table` object so readers always see a matching pair. It's only
+checked when all 32 slots are full. It starts with 1/64 of the main table's slots, and when it holds 75% of that, the
+main table resizes (same as reaching the load factor; the stash could also grow by itself, that's just a safety net).
+A resize moves the stash entries into the new, half empty main table, so the stash starts over (nearly) empty. Inserts
+into the stash happen under the main table's read lock, a main resize takes the write lock (the cooperative resize of
+Phase 8 is unchanged, the stash is one more chunk to copy). The stash resizes under `CompactHashTable`'s own global lock:
+with a shared one, a thread copying into the new stash during a main resize could wait for the lock that the main
+resizer holds while it waits for that thread.
+
+**Verification.** A stress test (in the scratchpad, like the bucket test) checks:
+* single thread, 20M random keys + 40K "crowded" keys (same low 42 bits, so they all compete for the same windows and
+  force the stash and a stash-triggered resize) + edge keys (windows wrapping around the end of the table, b1 == b2,
+  b1 + b2 overflowing): every key is found with its value after all the resizes, none of 20M absent keys is found;
+* 12 threads, each inserting *every* key (6M or 300K, incl. crowded ones) in its own order while 3 readers check the
+  keys that are already in: every key is added exactly once, readers never miss a key or get a wrong move. 6 rounds OK.
+
+(The crowded keys are slow in the stash: they share their low bits, so in `CompactHashTable` they end up in one long
+linear chain. Zobrist hashes don't do that.)
+
+Deterministic mode: all 20 levels and 5 bigger ones from the new packs (sasquatch3_21, microban4_96, boxxle1_40,
+original_51, sokhard_160: 1.8M-8.6M expansions) give exactly the same expansions, visited states and solutions as
+before, at the same speed.
+
+**Memory.** The visited tables are exactly 20% smaller (8 instead of 10 bytes per slot; the stash adds at most 1/64 of
+the slots at 10 bytes). On orig_13 (2x4 threads) the tables and stashes behaved as expected: the stash held ~0.1-0.6% of
+the keys before each resize, resizes happened at load 0.9, at the end 2^28 + 2^29 slots = 6.4 GB instead of 8.1 GB.
+The number of visited states at the 12 GB guard is not a good measure of this: the guard looks at the process working
+set, which the OS trims and which includes the old tables and queue arrays until a GC frees them. The same old build gave
+432M (2x6 threads) and 674M (2x4 threads), three runs of the new one 668M, 276M and 490M.
+
 ## Test levels
 `levels/<pack>/` holds 18 popular level collections (1463 levels, downloaded as text from sourcecode.se): Microban I-IV,
 Sasquatch I-III, Grigr 2001, SokEvo, SokHard, the Cosmos sets, Yoshio Murase's, Original & Extra and Boxxle 1. One run

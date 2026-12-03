@@ -9,7 +9,7 @@ using soko.Collections;
 namespace soko;
 
 // visited states: Zobrist hash -> the move that led to the state (no parent hash, see README Phase 19)
-using StateTable = CompactHashTable<Move>;
+using StateTable = QuotientHashTable;
 
 public class SolutionIndicator
 {
@@ -24,7 +24,7 @@ public class SolutionIndicator
 /// </summary>
 public abstract class Solver
 {
-    public static readonly int NumSolverThreadsPerSide = 6;  //(Environment.ProcessorCount-2) / 2;
+    public static readonly int NumSolverThreadsPerSide = 4;  //(Environment.ProcessorCount-2) / 2;
 
     // add this number to the already made steps if the box we're moving is not the same as the previous step
     // in order to guide the A* to pick states that move the same box
@@ -95,6 +95,8 @@ public abstract class Solver
     public abstract string Describe { get; }
     /// <summary>The number of expanded states, only for the deterministic solver.</summary>
     public virtual (long forward, long backward)? DeterministicExpansions => null;
+    /// <summary>Visited tables: slots (in millions) and stash keys, forward|backward</summary>
+    public abstract string VisitedTableStats { get; }
 }
 
 public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver where TEntry : struct
@@ -124,6 +126,8 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
     public override int ForwardMaxPriority => statesToProcess.buckets.Count;
     public override int BackwardMaxPriority => statesToProcessBck.buckets.Count;
     public override string Describe => $"queue entry {QueueEntry<TEntry>.Words * 4} B (state {codec.StateBits} bits)";
+    public override string VisitedTableStats =>
+        $"{forwardVisitedStates.Capacity >> 20}M/{forwardVisitedStates.StashCount}|{backwardVisitedStates.Capacity >> 20}M/{backwardVisitedStates.StashCount}";
 
     public override Task Solve()
     {
@@ -150,7 +154,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
 
         solutionIndicator = new SolutionIndicator();
 
-        forwardVisitedStates = new StateTable(8 << 20);    // 16M slots
+        forwardVisitedStates = new StateTable(8 << 20);    // 8M slots
         backwardVisitedStates = new StateTable(8 << 20);
 
         statesToProcess = new(lowestPriorityDetector: UseLowestPriorityDetector);
@@ -281,7 +285,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         var z = solutionIndicator.commonState;
         while (z != startStateZ)
         {
-            var move = forwardVisitedStates[z];
+            var move = new Move { encoded = forwardVisitedStates[z] };
             // the indexer returns default (0, 0) for a missing state; the loop guard catches a cycle
             if (move.encoded == 0 || forwardSteps.Count > forwardVisitedStates.Count)
                 throw new InvalidOperationException($"Broken forward chain at state {z:X} after {forwardSteps.Count} steps");
@@ -295,7 +299,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         z = solutionIndicator.commonState;
         while (!endStateZs.Contains(z))
         {
-            var move = backwardVisitedStates[z];
+            var move = new Move { encoded = backwardVisitedStates[z] };
             if (move.encoded == 0 || backwardSteps.Count > backwardVisitedStates.Count)
                 throw new InvalidOperationException($"Broken backward chain at state {z:X} after {backwardSteps.Count} steps");
             backwardSteps.Add(move);
@@ -354,7 +358,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
     {
         codec.Unpack(QueueEntry<TEntry>.AsWords(ref entry), boxes, out int player);
         state.Load(boxes, player);
-        return visited[state.GetZHash()];
+        return new Move { encoded = visited[state.GetZHash()] };
     }
 
     protected class ForwardSolverThread(Solver<TEntry> solver, State fwdState)
@@ -451,7 +455,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                     var newZHash = fwdState.GetZHash();
                     Prof.Lap(Prof.T.ZHash, ref t0);
 
-                    bool added = forwardVisitedStates.TryAdd(newZHash, move);
+                    bool added = forwardVisitedStates.TryAdd(newZHash, move.encoded);
                     Prof.Lap(Prof.T.VisitedTryAdd, ref t0);
                     if (added)
                     {
@@ -606,7 +610,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                     // the forward search wouldn't push this box from the new state (PI-corral): not needed as a predecessor
                     bool allowed = !PICorralPruningBackward || piCorral.Allows(bckState, move.BoxPos);
                     if (!allowed) Prof.Inc(Prof.C.PICorralBackwardPruned);
-                    bool added = allowed && backwardVisitedStates.TryAdd(newZHash, move);
+                    bool added = allowed && backwardVisitedStates.TryAdd(newZHash, move.encoded);
                     Prof.Lap(Prof.T.VisitedTryAdd, ref t0);
                     if (added)
                     {

@@ -278,8 +278,8 @@ public class State(Level level, int[] initialBoxPositions, int initialPlayerPosi
     {
         reachable.CalculateReachableMap();
         ulong z = boxZhash ^ level.playerZbits[reachable.playerPosition];
-        // make sure we don't generate 0 (empty) or 1 (LOCKED_STATE)
-        return z < CompactHashTable<Move>.MIN_SAFE_KEY ? z + CompactHashTable<Move>.MIN_SAFE_KEY : z;
+        // the visited tables need keys whose upper 32 bits are not all 0 (see QuotientHashTable)
+        return (z >> 32) == 0 ? z | (1UL << 32) : z;
     }
 
 

@@ -26,7 +26,7 @@ public static class Prof
     {
         Expansions, Children, ChildKept, ChildNotKept,
         TunnelForced, TunnelFallback, PICorralPruned, PICorralPrunedMoves, PICorralDeadlock, PICorralBackwardPruned, DeadlockFrozenCutOff, MatchingFastPath, MatchingFull, LapjvAugmented, LapjvAugmentedRows, LinearConflict,
-        HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks, HashResizeHelped,
+        HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks, HashResizeHelped, HashStashInsert,
         QEnqReserveCasFail, QEnqCommitSpin, QDeqHeadCasFail, QResize, QSpill, QRefill, QEmptyBucketSkips,
         RwReadBackoff, RwWriteWaitSpins,
         ReachCalcCalls, ReachFills, ReachFillCells,

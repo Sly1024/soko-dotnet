@@ -98,7 +98,7 @@ class Program
 
         unsafe
         {
-            Console.WriteLine($"move: {sizeof(Move)}, visited slot: {sizeof(ulong) + sizeof(Move)} B, {solver.Describe}, threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}, buckets: {Collections.BucketConfig.Describe}");
+            Console.WriteLine($"move: {sizeof(Move)}, visited slot: {sizeof(ulong)} B, {solver.Describe}, threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}, buckets: {Collections.BucketConfig.Describe}");
         }
 
         watch = new Stopwatch();
@@ -218,6 +218,7 @@ class Program
             // $" LP: {solver.statesToProcess.lpd_counter}|{solver.statesToProcessBck.lpd_counter}",
             // $" AvgProbe: {Num((double)solver.forwardVisitedStates._probe_count / solver.forwardVisitedStates._findKeyOrEmpty_count)}|{Num((double)solver.backwardVisitedStates._probe_count / solver.backwardVisitedStates._findKeyOrEmpty_count)}",
             $" MaxPrio: {solver.ForwardMaxPriority}|{solver.BackwardMaxPriority}",
+            $" Slots/stash: {solver.VisitedTableStats}",
             "                "
         ));
 
