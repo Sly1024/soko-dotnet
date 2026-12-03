@@ -10,14 +10,16 @@ namespace soko;
 /// an exact, reproducible metric for comparing changes to the search (one run instead of many noisy ones).
 ///
 /// Everything else is already deterministic: the Zobrist bitstrings use a fixed seed, the order of a bucket only depends
-/// on the order of its pushes and pops, the PI-corral detection scans the cells in order. The nondeterminism of the normal solver comes only from the threads (dequeue order,
-/// which thread's TryAdd wins and so which parent is stored, a temporarily stale lowestPriority, when the frontiers meet).
+/// on the order of its pushes and pops, a state loaded from the queue always has its boxes sorted by cell, the PI-corral
+/// detection scans the cells in order. The nondeterminism of the normal solver comes only from the threads (dequeue
+/// order, which thread's TryAdd wins and so which move is stored, a temporarily stale lowestPriority, when the frontiers
+/// meet).
 /// With a single thread the concurrent collections behave like plain ones and lowestPriority is always exact, so the
 /// background thread that corrects it isn't started.
 ///
 /// It's ~6-10x slower in wall time than the normal solver (1 core instead of 12).
 /// </summary>
-public class DeterministicSolver(Level level) : Solver(level)
+public class DeterministicSolver<TEntry>(Level level, StateCodec codec) : Solver<TEntry>(level, codec) where TEntry : struct
 {
     protected override int ForwardThreadCount => 1;
     protected override int BackwardThreadCount => 1;
@@ -25,6 +27,7 @@ public class DeterministicSolver(Level level) : Solver(level)
 
     public long ForwardExpansions { get; private set; }
     public long BackwardExpansions { get; private set; }
+    public override (long forward, long backward)? DeterministicExpansions => (ForwardExpansions, BackwardExpansions);
 
     protected override Task Run(ForwardSolverThread[] fwdSolvers, BackwardSolverThread[] bckSolvers)
     {

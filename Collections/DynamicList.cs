@@ -37,11 +37,3 @@ public class DynamicList<T>(int capacity)
     public int Count { get => idx; }
 
 }
-public static class DynmicListExtensions
-{
-    public static int FindZhash(this DynamicList<HashState> list, ulong zHash)
-    {
-        for (var i = 0; i < list.idx; i++) if (list.items[i].zHash == zHash) return i;
-        return -1;
-    }
-}

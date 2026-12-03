@@ -251,12 +251,35 @@ public class State(Level level, int[] initialBoxPositions, int initialPlayerPosi
         else reachable.ApplyPushMove(boxPos, newBoxPos, offset);
     }
 
+    /// <summary>
+    /// Replaces the whole state: the boxes (sorted by cell index, the canonical order) and the normalized player position.
+    /// The reachable map is recalculated by the next GetZHash() / move generation.
+    /// </summary>
+    public void Load(ReadOnlySpan<int> sortedBoxes, int playerPosition)
+    {
+        var t = reachable.table;
+        foreach (var b in boxPositions.list) t[b] = 0;     // not reachable (yet)
+        boxPositions.Set(sortedBoxes);
+        ulong z = 0;
+        foreach (var b in sortedBoxes)
+        {
+            t[b] = PlayerReachable.BOX;
+            z ^= level.boxZbits[b];
+        }
+        boxZhash = z;
+        reachable.playerPosition = playerPosition;
+        reachable.Invalidate();
+    }
+
+    /// <summary>Sorts the box list by cell index (see Load).</summary>
+    public void SortBoxes() => boxPositions.Sort();
+
     public ulong GetZHash()
     {
         reachable.CalculateReachableMap();
         ulong z = boxZhash ^ level.playerZbits[reachable.playerPosition];
         // make sure we don't generate 0 (empty) or 1 (LOCKED_STATE)
-        return z < CompactHashTable<HashState>.MIN_SAFE_KEY ? z + CompactHashTable<HashState>.MIN_SAFE_KEY : z;
+        return z < CompactHashTable<Move>.MIN_SAFE_KEY ? z + CompactHashTable<Move>.MIN_SAFE_KEY : z;
     }
 
 

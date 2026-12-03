@@ -30,6 +30,23 @@ public class BoxPositions
         index[newPos] = idx;
     }
 
+    /// <summary>Replaces all positions (same number of boxes), e.g. when a state is loaded from its packed form.</summary>
+    public void Set(System.ReadOnlySpan<int> positions)
+    {
+        for (int i = 0; i < numBoxes; i++)
+        {
+            list[i] = positions[i];
+            index[positions[i]] = i;
+        }
+    }
+
+    /// <summary>Sorts the list by cell index (the canonical order: it decides the order of the generated moves).</summary>
+    public void Sort()
+    {
+        System.Array.Sort(list);
+        for (int i = 0; i < numBoxes; i++) index[list[i]] = i;
+    }
+
     public int[] ToArray()
     {
         return [.. list];

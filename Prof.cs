@@ -17,14 +17,14 @@ public static class Prof
     // timed sections (exclusive time, measured with Lap())
     public enum T
     {
-        Dequeue, MoveStateInto, GenMoves, ApplyMove, ZHash, VisitedTryAdd, OtherContains,
+        Dequeue, LoadState, GenMoves, ApplyMove, ZHash, VisitedTryAdd, OtherContains,
         Heuristic, Enqueue, RevertMove, Idle, COUNT
     }
 
     // event counters
     public enum C
     {
-        Expansions, Children, MoveStateIntoSteps, ChildKept, ChildNotKept,
+        Expansions, Children, ChildKept, ChildNotKept,
         TunnelForced, TunnelFallback, PICorralPruned, PICorralPrunedMoves, PICorralDeadlock, PICorralBackwardPruned, DeadlockFrozenCutOff, MatchingFastPath, MatchingFull, LapjvAugmented, LapjvAugmentedRows, LinearConflict,
         HashTryAddSlotCasFail, HashLockedSpin, HashResize, HashResizeTicks, HashResizeHelped,
         QEnqReserveCasFail, QEnqCommitSpin, QDeqHeadCasFail, QResize, QSpill, QRefill, QEmptyBucketSkips,

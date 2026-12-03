@@ -147,6 +147,9 @@ walk up the "parent" chain from both states (current and target) and eventually 
 apply the steps in reverse (`ApplyPullMove`) when walking upward from the current state to the common node. Then
 we apply the steps forward when going down on the common -> target path. This is done by the `MoveStateInto` function.
 
+(Replaced in Phase 19: the queue entries now hold the packed state itself, so there is no walk, and the visited table
+no longer stores the parent.)
+
 ### MoveRanges
 First, I realized that when a state is reached by applying a move, we need to generate the Z-hash which requires the normalized 
 player position, so we `CalculatePlayerReachableMap` and it is a costly operation. Then we add the state to our `statesToProcess`
@@ -1118,3 +1121,79 @@ expansions as a single-threaded simulation of the same order.
 
 The hybrid bucket is the default; `SOKO_FIFO_BUCKETS=1` switches back to the FIFO buckets, `SOKO_HYBRID=K` sets the ring
 size (a power of two). The first output line shows which one is used (`buckets: hybrid K=32`).
+
+
+## Phase 19 - The state in the queue, no parent in the visited table (Claude)
+
+Memory is what stops the hard levels (orig_13, sometimes orig_4). Where it went (the orig_13 run from Phase 18,
+stopped at 9 minutes with 9.5 GB): the visited tables hold every generated state, a slot was the key (8 bytes) + the
+parent's hash (8) + the move (2) = **18 bytes**, at 45-90% load; the queues hold 12/16-byte entries (the hash +
+distance) for about 40-60% of the states. The parent's hash was only needed for walking the search tree
+(`MoveStateInto`, 17% of the time on orig_43): the queue only had the hash of the next state, so the thread's state had
+to be moved there through the common ancestor.
+
+The change: the queue entry holds the **packed state** itself (no hash), and the visited table only the **move** that
+led to the state.
+* **Dequeue**: unpack the boxes and the player position into the thread's working state (`State.Load`), compute the hash
+  (one flood fill), and look up the last move in the visited table (tunnels and the same-box rule need it). No walk.
+* **The held child** (Phase 8): the working state is still its parent, so its move is simply applied again.
+* **The solution**: the thread that finds the meeting state packs it too. From there the parents are recomputed: look up
+  the move, undo it, hash the state - one fill per solution step instead of a stored 8-byte parent per visited state.
+* A visited slot is now **10 bytes** instead of 18 (`CompactHashTable<Move>`).
+
+### Packing a state: the combinatorial number system
+The cells a box can ever be on (not dead in at least one of the two searches) get indexes 0..D-1. With the box indexes
+sorted, b1 < b2 < ... < bn, the **rank** C(b1, 1) + C(b2, 2) + ... + C(bn, n) numbers every set of n boxes on D cells from
+0 to C(D, n) - 1 without gaps, so it needs only log2 C(D, n) bits, much less than a bitmask:
+
+| Level   | boxes | bitmask + player | rank + player | queue entry |
+|---------|------:|-----------------:|--------------:|------------:|
+| orig_43 | 9     | 95 bits          | 45 bits       | 12 bytes    |
+| orig_13 | 16    | 125 bits         | 71 bits       | 16 bytes    |
+| orig_4  | 20    | 119 bits         | 80 bits       | 16 bytes    |
+
+Packing is n table lookups and additions (`UInt128`: orig_4's rank needs 73 bits). Unpacking is greedy from the highest
+box down: box k is on the largest x with C(x, k) <= rank, then rank -= C(x, k); x only decreases, so it's one pass over
+the cells. The player is a separate field (its index among the cells the player can reach). See `StateCodec.cs`.
+
+### Queue entries of different sizes: a generic solver
+The entry size depends on the level, so the solver is generic in the entry type: `Solver<TEntry>`, with a few size
+classes (`Entry12`, `Entry16`, `Entry20`, `Entry24`, `Entry32`: `[InlineArray(N)]` structs of N uints). `Solver.Create`
+picks the smallest one that fits. The JIT compiles separate code for each struct type, so this costs nothing at run time;
+the collections are unchanged (they were already generic). The non-generic base class `Solver` keeps the settings and
+what `Program` needs (statistics, the solution). Word 0 of an entry is `distance << 1 | 1` (the 1 marks a valid entry,
+an empty dequeue returns all zeros), the packed state follows.
+
+The backward queue entries don't need the index of their end state any more (the walk had to start from the right end
+state's tree): any `State` object can load any state, so each backward thread has a single working state.
+
+### Verification
+A state loaded from the queue has its boxes sorted by cell, while the walk left them in an order that depended on the
+path. The box order decides the order of the generated moves, so the search is slightly different (deterministic
+expansions: orig_43 637K instead of 635K, orig_3 18.1K instead of 30.5K, orig_2 15.5K instead of 10.3K). For an exact
+check, the old version was changed to sort its boxes after every walk from the queue: on all 20 levels, the new version
+gives exactly the same expansions, visited states and solutions in deterministic mode. The codec was also checked with
+~14,000 round trips (pack, unpack, compare boxes, player and hash) on random push/pull sequences of orig_4, orig_13,
+orig_43 and demo0.
+
+With exactly the same search (deterministic mode, vs. the sorted old version): orig_43 **2.49s instead of 2.91s**,
+orig_17 **0.64s instead of 0.95s** - the walk's chain of hash lookups is gone.
+
+Memory, 12 threads, until the 12 GB guard: `orig_13` now gets to **430M visited states** (147.6M + 282.9M, after 3:40)
+instead of 316M (99.6M + 216.0M, after 2:25) - about 29 instead of 39 bytes per visited state (-27%, queues included).
+Still not enough for orig_13. `orig_4` was solved in all 3 runs (1:33, 2:26, 0:27; the slowest peaked at 9.2 GB with
+300M states).
+
+### Limits and a fix found with the new test levels
+The end states of the backward search used to include every empty area around the goals, also pockets sealed off by
+walls that the player can never reach from the start (harmless before, just a few useless states). The codec only
+encodes player cells reachable from the start, so these areas are now skipped.
+
+The rank must fit in 128 bits (`UInt128`): 19 of the new test levels (`levels/<pack>/`) need 133-389 bits (34-162
+boxes on 149-405 box cells, mostly Sasquatch II/III) and are rejected with "Level too big for the state encoding".
+
+## Test levels
+`levels/<pack>/` holds 18 popular level collections (1463 levels, downloaded as text from sourcecode.se): Microban I-IV,
+Sasquatch I-III, Grigr 2001, SokEvo, SokHard, the Cosmos sets, Yoshio Murase's, Original & Extra and Boxxle 1. One run
+each (12 threads, 30 s limit): 1055 solved in < 0.5 s, 123 in 0.5-2 s, 61 in 2-10 s, 23 in 10-30 s, 182 timed out,
+19 too big for the encoding. `sokhard` is the best source of mid-range levels (122 of 169 take 0.5-10 s).

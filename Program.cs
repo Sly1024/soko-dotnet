@@ -84,12 +84,21 @@ class Program
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
 
-        solver = deterministic ? new DeterministicSolver(level) : new Solver(level);
+        try
+        {
+            solver = Solver.Create(level, deterministic);
+        }
+        catch (Exception e)     // e.g. a level too big for the state encoding
+        {
+            Console.WriteLine($"ERROR: {e.Message}");
+            Environment.ExitCode = 1;
+            return null;
+        }
         finished = false;
 
         unsafe
         {
-            Console.WriteLine($"move: {sizeof(Move)}, hashstate: {sizeof(HashState)}, ptr: {sizeof(IntPtr)}, ToProc: {sizeof(ToProcess)}|{sizeof(ToProcessBck)} threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}, buckets: {Collections.BucketConfig.Describe}");
+            Console.WriteLine($"move: {sizeof(Move)}, visited slot: {sizeof(ulong) + sizeof(Move)} B, {solver.Describe}, threads: {(deterministic ? "1+1 (deterministic)" : $"2x{Solver.NumSolverThreadsPerSide}")}, buckets: {Collections.BucketConfig.Describe}");
         }
 
         watch = new Stopwatch();
@@ -138,10 +147,10 @@ class Program
         }
         if (errors.Count > 0) Environment.ExitCode = 1;
 
-        if (solver is DeterministicSolver ds)
+        if (solver.DeterministicExpansions is var (fwdExp, bckExp))
         {
-            Console.WriteLine($"Deterministic: {ds.ForwardExpansions:N0} forward + {ds.BackwardExpansions:N0} backward = {ds.ForwardExpansions + ds.BackwardExpansions:N0} expansions, " +
-                $"visited {solver.forwardVisitedStates.Count:N0} + {solver.backwardVisitedStates.Count:N0}");
+            Console.WriteLine($"Deterministic: {fwdExp:N0} forward + {bckExp:N0} backward = {fwdExp + bckExp:N0} expansions, " +
+                $"visited {solver.ForwardVisitedCount:N0} + {solver.BackwardVisitedCount:N0}");
         }
         Prof.Report();
         return solver;
@@ -149,10 +158,10 @@ class Program
 
     private static async Task PrintStats()
     {
-        PerformanceCounter.Register("fwd_working_set", () => solver.statesToProcess.Count);
-        PerformanceCounter.Register("bck_working_set", () => solver.statesToProcessBck.Count);
-        PerformanceCounter.Register("fwd_visited_set", () => solver.forwardVisitedStates.Count);
-        PerformanceCounter.Register("bck_visited_set", () => solver.backwardVisitedStates.Count);
+        PerformanceCounter.Register("fwd_working_set", () => solver.ForwardQueueCount);
+        PerformanceCounter.Register("bck_working_set", () => solver.BackwardQueueCount);
+        PerformanceCounter.Register("fwd_visited_set", () => solver.ForwardVisitedCount);
+        PerformanceCounter.Register("bck_visited_set", () => solver.BackwardVisitedCount);
 
 
         while (!finished)
@@ -202,13 +211,13 @@ class Program
             $" Mem: {Process.GetCurrentProcess().WorkingSet64 >> 20} MB",
             // $" Accu: {GC.GetTotalAllocatedBytes() >> 20} MB",
             $" GC: {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)}",
-            $" Active: {Num(solver.statesToProcess.Count)}|{Num(solver.statesToProcessBck.Count)}",
+            $" Active: {Num(solver.ForwardQueueCount)}|{Num(solver.BackwardQueueCount)}",
             $" ({Num(fwdActiveRate)}|{Num(bckActiveRate)}/s)",
-            $" - Visited: {Num(solver.forwardVisitedStates.Count)}|{Num(solver.backwardVisitedStates.Count)}",
+            $" - Visited: {Num(solver.ForwardVisitedCount)}|{Num(solver.BackwardVisitedCount)}",
             $" ({Num(fwdVisitedRate)}|{Num(bckVisitedRate)}/s)",
             // $" LP: {solver.statesToProcess.lpd_counter}|{solver.statesToProcessBck.lpd_counter}",
             // $" AvgProbe: {Num((double)solver.forwardVisitedStates._probe_count / solver.forwardVisitedStates._findKeyOrEmpty_count)}|{Num((double)solver.backwardVisitedStates._probe_count / solver.backwardVisitedStates._findKeyOrEmpty_count)}",
-            $" MaxPrio: {solver.statesToProcess.buckets.Count}|{solver.statesToProcessBck.buckets.Count}",
+            $" MaxPrio: {solver.ForwardMaxPriority}|{solver.BackwardMaxPriority}",
             "                "
         ));
 
