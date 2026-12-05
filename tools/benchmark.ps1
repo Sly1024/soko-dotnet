@@ -16,6 +16,7 @@
     .\tools\benchmark.ps1                                  # all 90 levels, 10 minutes each (up to 15 hours)
     .\tools\benchmark.ps1 -TimeoutSec 60                   # 1 minute each
     .\tools\benchmark.ps1 -From 1 -To 10                   # only original_1 .. original_10
+    .\tools\benchmark.ps1 -Levels 1,2,3,4,9                # only these levels
     .\tools\benchmark.ps1 -Resume -Out benchmarks\original-20261205-2200.tsv   # continue an interrupted run
     $env:SOKO_MEM_GB = '8'; .\tools\benchmark.ps1          # solver switches are environment variables, as usual
 #>
@@ -24,6 +25,7 @@ param(
     [string]$Prefix = 'original_',
     [int]$From = 1,
     [int]$To = 90,
+    [string[]]$Levels = @(),    # if set, only these level numbers (instead of -From .. -To); "1,2,3" also works
     [int]$TimeoutSec = 600,
     [string]$Out = '',
     [switch]$Resume,
@@ -58,12 +60,16 @@ if ($LogDir) { New-Item -ItemType Directory -Force $LogDir | Out-Null }
 
 $commit = (& git rev-parse --short HEAD 2>$null)
 $envs = (Get-ChildItem Env: | Where-Object { $_.Name -like 'SOKO_*' } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
-Write-Host "Levels $Prefix$From..$To, $TimeoutSec s each, commit $commit $envs"
+# powershell -File passes "1,2,3" as one string: split it
+$levelList = @(($Levels -join ',') -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+$numbers = if ($levelList.Count -gt 0) { $levelList } else { $From..$To }
+$which = if ($levelList.Count -gt 0) { "$Prefix$($levelList -join ',')" } else { "$Prefix$From..$To" }
+Write-Host "Levels $which, $TimeoutSec s each, commit $commit $envs"
 Write-Host "Results: $Out"
 Write-Host ''
 
 $tmp = Join-Path $env:TEMP 'soko-benchmark-output.txt'
-for ($i = $From; $i -le $To; $i++) {
+foreach ($i in $numbers) {
     $name = "$Prefix$i"
     if ($done.ContainsKey($name)) { continue }
     $file = Join-Path $LevelDir "$name.sok"
