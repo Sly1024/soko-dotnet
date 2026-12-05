@@ -27,9 +27,10 @@ internal static class HashTableGlobal
  *     bits  0-15: the value
  *     bits 16-17: the phase (which window)
  *     bits 18-20: the offset of the slot in the window (slot = home + offset), 0-7
- *     bits 21-63: the key bits that the home index doesn't give: phase 0 stores key >> s (b2 and upper),
+ *     bits 21-62: the key bits that the home index doesn't give: phase 0 stores key >> s (b2 and upper),
  *                 the other phases store b1 | upper << s (b2 can be computed from the home index and b1).
- *     That's 64 - s bits, which fit in 43 bits if s >= 21 (minimum table: 2M slots).
+ *     That's 64 - s bits, which fit in 42 bits if s >= 22 (minimum table: 4M slots).
+ *     bit 63:     a mark, used by the memory wipe (see TryMark, SweepChunk), not part of the entry
  *
  * From the slot index and the stored bits the full key can be computed (home = index - offset, then b1/b2 from the
  * phase), so this is exact: no extra false matches compared with storing the whole key. To look up a key we compute,
@@ -62,8 +63,9 @@ public class QuotientHashTable
     private const int OffsetShift = 18;
     private const int StoredShift = 21;
     private const ulong ValueMask = 0xFFFF;
+    private const ulong MarkBit = 1UL << 63;       // a mark for the pruning experiments (see TryMark), not part of the entry
 
-    public const int MinSizeBits = StoredShift;     // the 64 - s stored key bits must fit in 64 - 21 bits
+    public const int MinSizeBits = StoredShift + 1; // the 64 - s stored key bits must fit in 64 - 21 bits, - 1 for MarkBit
     public const int MaxSizeBits = 30;              // .NET array length limit (and 2s < 64)
 
     private const int StashSizeShift = 6;           // initial stash slots = main slots / 64
@@ -75,7 +77,8 @@ public class QuotientHashTable
         public readonly ulong mask;
         public readonly ulong[] slots;
 
-        public readonly CompactHashTable<ushort> stash;  // its keys are never 0 or 1 (LOCKED): their upper 32 bits aren't 0
+        public CompactHashTable<ushort> stash;           // its keys are never 0 or 1 (LOCKED): their upper 32 bits aren't 0
+                                                         // (replaced by a wipe, see FinishWipe)
         public readonly int stashLimit;                  // the main table resizes when the stash has this many keys
 
         public Table(int sizeBits)
@@ -140,7 +143,7 @@ public class QuotientHashTable
                 int i = (int)((home + (ulong)d) & m);
                 ulong e = Volatile.Read(ref t.slots[i]);
                 if (e == 0) { idx = i; entry = expected; return Probe.Empty; }
-                if ((e & ~ValueMask) == expected) { idx = i; entry = expected; return Probe.Found; }
+                if ((e & ~(ValueMask | MarkBit)) == expected) { idx = i; entry = expected; return Probe.Found; }
             }
         }
         idx = -1;
@@ -155,7 +158,7 @@ public class QuotientHashTable
         ulong m = t.mask;
         int p = (int)(e >> PhaseShift) & 3;
         ulong d = (e >> OffsetShift) & 7;
-        ulong stored = e >> StoredShift;
+        ulong stored = (e & ~MarkBit) >> StoredShift;
         ulong home = ((ulong)idx - d) & m;
         if (p == 0) return (stored << s) | home;
         ulong b1 = stored & m;
@@ -214,11 +217,57 @@ public class QuotientHashTable
         }
         rwLock.ReleaseReadLock();
 
-        if (resize) Resize(t);
+        if (resize && !GrowthDenied)
+        {
+            // the memory wipe may forbid growing (then the table runs fuller, the stash takes the overflow, until the wipe)
+            var canGrow = CanGrow;
+            if (canGrow == null || canGrow(GrowthBytes(t))) Resize(t);
+            else GrowthDenied = true;
+        }
         return true;
     }
 
     public bool ContainsKey(ulong key) => Find(Volatile.Read(ref table), key, out _);
+
+    /// <summary>
+    /// Asked before every resize with the number of bytes the resize needs (null: always allowed). If it says no, the
+    /// table doesn't grow and GrowthDenied is set (the memory wipe resets it).
+    /// </summary>
+    public Func<long, bool> CanGrow;
+    public volatile bool GrowthDenied;
+
+    // a resize allocates the new main table (2x slots, 8 bytes) and its stash (1/64 of that, 10 bytes per slot)
+    private static long GrowthBytes(Table t) => 16L * t.slots.Length + 10L * 2 * t.slots.Length / 64;
+
+    public bool TryGetValue(ulong key, out ushort value) => Find(Volatile.Read(ref table), key, out value);
+
+    // marks of the keys in the stash (rare: the stash has ~0.6% of the keys)
+    private readonly HashSet<ulong> stashMarks = [];
+
+    /// <summary>
+    /// Marks a key that is in the table (pruning experiments). Thread-safe, but not together with inserts (a resize
+    /// would drop the marks).
+    /// </summary>
+    /// <returns>true if the key was marked now, false if it was already marked (or isn't in the table)</returns>
+    public bool TryMark(ulong key)
+    {
+        var t = Volatile.Read(ref table);
+        switch (ProbeMain(t, key, out int idx, out _))
+        {
+            case Probe.Found:
+                while (true)
+                {
+                    ulong e = Volatile.Read(ref t.slots[idx]);
+                    if ((e & MarkBit) != 0) return false;
+                    if (Interlocked.CompareExchange(ref t.slots[idx], e | MarkBit, e) == e) return true;
+                }
+            case Probe.Full:
+                if (!t.stash.ContainsKey(key)) return false;
+                lock (stashMarks) return stashMarks.Add(key);
+            default:
+                return false;
+        }
+    }
 
     /// <summary>The value of a key that is in the table (throws if it isn't).</summary>
     public ushort this[ulong key]
@@ -228,6 +277,87 @@ public class QuotientHashTable
             if (!Find(Volatile.Read(ref table), key, out var value)) throw new KeyNotFoundException($"Key {key:X16} not in the hash table");
             return value;
         }
+    }
+
+    /*
+     * Wipe (see MemoryWipe): keep only the marked keys, in place, without allocating a second table. Only while no
+     * other thread inserts or looks up. Several threads can share each step, chunk by chunk:
+     *
+     * 1. SweepChunk: unmarked slots become empty, marked ones lose their mark.
+     * 2. RepairChunk, repeated until a whole pass moves nothing: the empty slots broke the rule "the first empty slot
+     *    on the way means absent". For every key, if there's an empty slot before its own slot in its probe sequence,
+     *    the key moves there (re-encoded for its new phase/offset; CAS, other threads move other keys at the same time).
+     *    Every move puts a key strictly earlier in its own sequence, so this ends; when a pass moves nothing, no key
+     *    has an empty slot before it: lookups work again.
+     * 3. FinishWipe (one thread): a new stash; the marked keys of the old one are inserted normally (most of them fit
+     *    in the main table now).
+     */
+
+    public const int WipeChunkSize = 1 << 16;
+    public int WipeChunks => (Volatile.Read(ref table).slots.Length + WipeChunkSize - 1) / WipeChunkSize;
+
+    /// <returns>the number of keys kept in this chunk</returns>
+    public long SweepChunk(int chunk)
+    {
+        var slots = Volatile.Read(ref table).slots;
+        int start = chunk * WipeChunkSize, end = Math.Min(start + WipeChunkSize, slots.Length);
+        long kept = 0;
+        for (int i = start; i < end; i++)
+        {
+            ulong e = slots[i];
+            if (e == 0) continue;
+            if ((e & MarkBit) == 0) slots[i] = 0;
+            else { slots[i] = e & ~MarkBit; kept++; }
+        }
+        return kept;
+    }
+
+    /// <returns>the number of keys moved</returns>
+    public long RepairChunk(int chunk)
+    {
+        var t = Volatile.Read(ref table);
+        int start = chunk * WipeChunkSize, end = Math.Min(start + WipeChunkSize, t.slots.Length);
+        long moved = 0;
+        for (int i = start; i < end; i++)
+        {
+            ulong e = Volatile.Read(ref t.slots[i]);
+            if (e == 0) continue;
+            ulong key = DecodeKey(t, i, e);
+            while (true)
+            {
+                var r = ProbeMain(t, key, out int idx, out ulong entry);
+                if (r != Probe.Empty || idx == i) break;    // Found: no empty slot before it (Found at i)
+                if (Interlocked.CompareExchange(ref t.slots[idx], entry | (e & ValueMask), 0) == 0)
+                {
+                    Volatile.Write(ref t.slots[i], 0);
+                    moved++;
+                    break;
+                }
+                // another thread filled that slot first: look again
+            }
+        }
+        return moved;
+    }
+
+    /// <summary>After the repair: a new stash for the table, the marked keys of the old stash are inserted again.</summary>
+    /// <param name="keptInMain">the sum of SweepChunk's results</param>
+    public void FinishWipe(long keptInMain)
+    {
+        var t = Volatile.Read(ref table);
+        var oldStash = t.stash;
+        t.stash = new CompactHashTable<ushort>(1 << (t.sizeBits - StashSizeShift));
+        long keptInStash = 0;
+        lock (stashMarks)
+        {
+            foreach (var (key, value) in oldStash.Entries())
+            {
+                if (!stashMarks.Contains(key)) continue;
+                InsertUnique(t, key, value);
+                keptInStash++;
+            }
+            stashMarks.Clear();
+        }
+        count = (int)(keptInMain + keptInStash);
     }
 
     /*

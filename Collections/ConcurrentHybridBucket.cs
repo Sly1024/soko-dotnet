@@ -73,6 +73,16 @@ public class ConcurrentHybridBucket<T> : IBucket<T>
         }
     }
 
+    public int Count => _top + (_tailCommitted - _head);
+
+    public T GetAt(int i) => i < _top ? _buffer[i] : _buffer[_top + ((_head + i - _top) & _mask)];
+
+    public void Clear()
+    {
+        _buffer = new T[_ringSize * 2];
+        _top = _head = _tailReserved = _tailCommitted = 0;
+    }
+
     public void Enqueue(T item)
     {
         rwLock.AcquireReadLock();

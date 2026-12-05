@@ -45,8 +45,12 @@ public class ConcurrentBucketedPriorityQueue<T>
             Interlocked.CompareExchange(ref lowestPriority, priority, current);
     }
 
-    public T Dequeue()
+    public T Dequeue() => Dequeue(out _);
+
+    /// <param name="priority">the priority (bucket) of the dequeued item, -1 if the queue was empty</param>
+    public T Dequeue(out int priority)
     {
+        priority = -1;
         if (Count == 0)
         {
             return default!;
@@ -58,6 +62,7 @@ public class ConcurrentBucketedPriorityQueue<T>
         {
             if (buckets[p].TryDequeue(out var result))
             {
+                priority = p;
                 soko.Prof.Inc(soko.Prof.C.QEmptyBucketSkips, p - initialLP);
                 Interlocked.Decrement(ref count);
 
@@ -75,6 +80,25 @@ public class ConcurrentBucketedPriorityQueue<T>
     }
 
     public int Count => Volatile.Read(ref count);
+
+    /// <summary>
+    /// Drops every bucket with a priority above maxKept (their buffers are released). Only while no other thread uses
+    /// the queue (see MemoryWipe).
+    /// </summary>
+    /// <returns>the number of items dropped</returns>
+    public long DropAbove(int maxKept)
+    {
+        long dropped = 0;
+        for (int p = maxKept + 1; p < buckets.Count; p++)
+        {
+            var b = buckets[p];
+            dropped += b.Count;
+            b.Clear();
+        }
+        count -= (int)dropped;
+        lowestPriority = 0;     // exact again after the next Dequeue scan
+        return dropped;
+    }
 
     // public int lpd_counter = 0;
     private void LowestPriorityDetector()

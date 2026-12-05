@@ -57,6 +57,23 @@ public abstract class Solver
     // later. orig_4: not solved in 400s (forward search 233M states) instead of 43s. Off.
     public static readonly bool PICorralPruningBackward = false;
 
+    /*
+     * Partial expansion (PEA*, experiment, switch: SOKO_PEA=1). A state popped at priority P only adds the children with
+     * priority <= P to the visited table and the queue. The others are not stored at all; instead the parent goes back
+     * into the queue at the lowest priority among them, and when it's popped from there it generates its children again
+     * (the ones already added are duplicates now, the next priority level gets added). Children the search never gets
+     * to are never stored, at the cost of generating children (and computing their heuristic) again.
+     * A child that is in the other side's visited table is added right away (that's the meeting state), a dead child
+     * (heuristic: unreachable) is added to the visited table so it isn't evaluated again.
+     */
+    public static readonly bool PartialExpansion = Environment.GetEnvironmentVariable("SOKO_PEA") != null;
+    // SOKO_PEA=k: children with priority <= P + k are added right away, only the worse ones are deferred
+    public static readonly int PartialExpansionSlack = int.TryParse(Environment.GetEnvironmentVariable("SOKO_PEA"), out var k) ? k : 0;
+    // SOKO_PEA_CLAIM=1: the deferred children are added to the visited table right away (so another parent can't take
+    // them, as without partial expansion), only the queue entries are deferred. When the parent comes back, it recognizes
+    // its own deferred children by the move stored for them (only this parent leads to a state with that push).
+    public static readonly bool PartialExpansionClaim = Environment.GetEnvironmentVariable("SOKO_PEA_CLAIM") != null;
+
     /// <summary>Creates the solver for the level, with the smallest queue entry that holds its packed states.</summary>
     public static Solver Create(Level level, bool deterministic)
     {
@@ -95,8 +112,14 @@ public abstract class Solver
     public abstract string Describe { get; }
     /// <summary>The number of expanded states, only for the deterministic solver.</summary>
     public virtual (long forward, long backward)? DeterministicExpansions => null;
-    /// <summary>Visited tables: slots (in millions) and stash keys, forward|backward</summary>
-    public abstract string VisitedTableStats { get; }
+    /// <summary>More counters, only for the deterministic solver (heuristic calls, parents put back by partial expansion).</summary>
+    public virtual string DeterministicDetails => null;
+    /// <summary>How full the visited tables are (states / slots), forward and backward. They double at 0.9.</summary>
+    public abstract (double forward, double backward) VisitedFill { get; }
+    /// <summary>The memory wipe keeps the memory in budget (then Program's hard guard is off).</summary>
+    public virtual bool MemoryWipeEnabled { get; protected set; }
+    /// <summary>While a memory wipe runs: its phase, progress and time so far (for the status line), otherwise null.</summary>
+    public virtual string WipeProgress => null;
 }
 
 public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver where TEntry : struct
@@ -125,13 +148,14 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
     public override int BackwardVisitedCount => backwardVisitedStates.Count;
     public override int ForwardMaxPriority => statesToProcess.buckets.Count;
     public override int BackwardMaxPriority => statesToProcessBck.buckets.Count;
-    public override string Describe => $"queue entry {QueueEntry<TEntry>.Words * 4} B (state {codec.StateBits} bits)";
-    public override string VisitedTableStats =>
-        $"{forwardVisitedStates.Capacity >> 20}M/{forwardVisitedStates.StashCount}|{backwardVisitedStates.Capacity >> 20}M/{backwardVisitedStates.StashCount}";
+    public override string Describe => $"queue entry {QueueEntry<TEntry>.Words * 4} B (state {codec.StateBits} bits)" + (PartialExpansion ? $", partial expansion (slack {PartialExpansionSlack}{(PartialExpansionClaim ? ", claim" : "")})" : "");
+    public override (double forward, double backward) VisitedFill =>
+        ((double)forwardVisitedStates.Count / forwardVisitedStates.Capacity, (double)backwardVisitedStates.Count / backwardVisitedStates.Capacity);
 
     public override Task Solve()
     {
         var (fwdSolvers, bckSolvers) = Setup();
+        StartMemoryWipeWatcher();
         return Run(fwdSolvers, bckSolvers);
     }
 
@@ -139,8 +163,8 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
     protected virtual Task Run(ForwardSolverThread[] fwdSolvers, BackwardSolverThread[] bckSolvers)
     {
         return Task.WhenAll([
-            .. fwdSolvers.Select(solver => RunSolverLoop(solver.SolveForwardOneStep)),
-            .. bckSolvers.Select(solver => RunSolverLoop(solver.SolveReverseOneStep)),
+            .. fwdSolvers.Select(solver => RunSolverLoop(solver.SolveForwardOneStep, solver.FlushHeld)),
+            .. bckSolvers.Select(solver => RunSolverLoop(solver.SolveReverseOneStep, solver.FlushHeld)),
         ]);
     }
 
@@ -207,15 +231,38 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
     // set when a solver thread fails (or from outside, e.g. out of memory): all solver threads stop
     private volatile bool stopRequested = false;
 
+    /*
+     * Exhaustion: a side whose queue is empty, while none of its threads is expanding a state or holding a child, has
+     * nothing left to search: the solver stops and reports that it found no solution. (Not "there is none": a memory
+     * wipe may have dropped states, and in theory a hash collision can hide one.)
+     * busy = the side's threads in the middle of a step or holding a child. A thread increments it BEFORE it dequeues,
+     * and the check reads busy BEFORE the queue count: so a thread that just took the last state can't be missed.
+     */
+    private int fwdBusy, bckBusy;
+    private volatile string exhaustedSide;
+
+    private void CheckExhausted(ref int busy, ConcurrentBucketedPriorityQueue<TEntry> queue, string side)
+    {
+        if (Volatile.Read(ref busy) == 0 && queue.Count == 0 && solutionIndicator.commonState == 0)
+        {
+            exhaustedSide = side;
+            stopRequested = true;
+        }
+    }
+
     public override void RequestStop() => stopRequested = true;
 
-    private Task RunSolverLoop(Action step)
+    private Task RunSolverLoop(Action step, Action flushHeld)
     {
         return Task.Run(() =>
         {
             try
             {
-                while (solutionIndicator.commonState == 0 && !stopRequested) step();
+                while (solutionIndicator.commonState == 0 && !stopRequested)
+                {
+                    if (pauseRequested) { PauseHere(flushHeld); continue; }
+                    step();
+                }
             }
             catch
             {
@@ -320,7 +367,11 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
 
     public override void PrintSolution()
     {
-        if (solutionIndicator.commonState == 0) return;
+        if (solutionIndicator.commonState == 0)
+        {
+            if (exhaustedSide != null) Console.WriteLine($"No solution found (the {exhaustedSide} search ran out of states)");
+            return;
+        }
 
         var (forwardSteps, backwardSteps) = CollectSolutionSteps();
         forwardSteps.Reverse();
@@ -377,27 +428,59 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         bool hasNext = false;
         TEntry next;
         Move nextMove;
+        int nextPriority;
 
-        public long Expansions;     // states expanded by this thread
+        public long Expansions;     // states expanded by this thread (with partial expansion: incl. the repeated ones)
+        public long HeuristicCalls;
+        public long Requeues;       // partial expansion: parents put back into the queue
+
+        /// <summary>Puts the held child (if any) back into the queue (before a pause).</summary>
+        public void FlushHeld()
+        {
+            if (!hasNext) return;
+            statesToProcess.Enqueue(next, nextPriority);
+            hasNext = false;
+            Interlocked.Decrement(ref solver.fwdBusy);     // it was counted as busy while holding
+        }
 
         public void SolveForwardOneStep()
         {
             long t0 = 0;
             Prof.Start(ref t0);
             bool fromHold = hasNext;
-            if (!fromHold && statesToProcess.Count == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
+            if (!fromHold)
+            {
+                Interlocked.Increment(ref solver.fwdBusy);     // before the dequeue, see CheckExhausted
+                if (statesToProcess.Count == 0)
+                {
+                    Interlocked.Decrement(ref solver.fwdBusy);
+                    solver.CheckExhausted(ref solver.fwdBusy, statesToProcess, "forward");
+                    Prof.Lap(Prof.T.Idle, ref t0);
+                    return;
+                }
+            }
 
             TEntry toProcess;
+            int threshold;      // partial expansion: the priority this state was popped at
             if (fromHold)
             {
                 toProcess = next;
+                threshold = nextPriority;
                 hasNext = false;
             }
             else
             {
-                toProcess = statesToProcess.Dequeue();
+                toProcess = statesToProcess.Dequeue(out threshold);
             }
-            if (!QueueEntry<TEntry>.IsValid(ref toProcess)) { Prof.Lap(Prof.T.Idle, ref t0); return; }
+            if (!QueueEntry<TEntry>.IsValid(ref toProcess))
+            {
+                // only after a dequeue (a held child is always valid): another thread took the last state
+                Interlocked.Decrement(ref solver.fwdBusy);
+                solver.CheckExhausted(ref solver.fwdBusy, statesToProcess, "forward");
+                Prof.Lap(Prof.T.Idle, ref t0);
+                return;
+            }
+            bool requeued = QueueEntry<TEntry>.IsRequeued(ref toProcess);
             var pushes = QueueEntry<TEntry>.Distance(ref toProcess) + 1;
 
             Prof.Lap(Prof.T.Dequeue, ref t0);
@@ -444,12 +527,86 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
             fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
             Prof.Lap(Prof.T.GenMoves, ref t0);
 
+            int minDeferred = int.MaxValue;     // partial expansion: the lowest priority of the children not added
             for (int i = 0; i < moveCount; i++)
             {
                 Move move = moves[i];
                 bool applied = fwdState.ApplyPushMove(move);
                 Prof.Lap(Prof.T.ApplyMove, ref t0);
-                if (applied)
+                if (applied && PartialExpansion)
+                {
+                    // partial expansion (see the comment at PartialExpansion)
+                    Prof.Inc(Prof.C.Children);
+                    var z = fwdState.GetZHash();
+                    if (PartialExpansionClaim && requeued && forwardVisitedStates.TryGetValue(z, out var stored))
+                    {
+                        // one of our deferred children (claimed in the visited table, not in the queue yet)?
+                        if (stored == move.encoded)
+                        {
+                            int pushDistance = fwdState.GetHeuristicPushDistance();
+                            HeuristicCalls++;
+                            int distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+                            int priority = pushDistance * HeuristicWeight + distance;
+                            if (pushDistance >= HeuristicDistances.Unreachable || priority < threshold) { }    // dead, or queued in an earlier round
+                            else if (priority > threshold + PartialExpansionSlack) minDeferred = Math.Min(minDeferred, priority);
+                            else
+                            {
+                                var item = QueueEntry<TEntry>.Make(codec, fwdState, distance);
+                                if (priority < heldPriority)
+                                {
+                                    if (holding) statesToProcess.Enqueue(held, heldPriority);
+                                    held = item;
+                                    heldMove = move;
+                                    heldPriority = priority;
+                                    holding = true;
+                                }
+                                else statesToProcess.Enqueue(item, priority);
+                            }
+                        }
+                    }
+                    else if (!forwardVisitedStates.ContainsKey(z))
+                    {
+                        if (backwardVisitedStates.ContainsKey(z))
+                        {
+                            if (forwardVisitedStates.TryAdd(z, move.encoded)) { solver.FoundMeetingState(z, fwdState); return; }
+                        }
+                        else
+                        {
+                            int pushDistance = fwdState.GetHeuristicPushDistance();
+                            HeuristicCalls++;
+                            if (pushDistance >= HeuristicDistances.Unreachable)
+                            {
+                                forwardVisitedStates.TryAdd(z, move.encoded);   // dead: don't evaluate it again
+                            }
+                            else
+                            {
+                                int distance = pushes + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+                                int priority = pushDistance * HeuristicWeight + distance;
+                                if (priority > threshold + PartialExpansionSlack)
+                                {
+                                    // deferred (with PartialExpansionClaim: claimed in the visited table, unless another parent has it)
+                                    if (!PartialExpansionClaim || forwardVisitedStates.TryAdd(z, move.encoded)) minDeferred = Math.Min(minDeferred, priority);
+                                }
+                                else if (forwardVisitedStates.TryAdd(z, move.encoded))
+                                {
+                                    var item = QueueEntry<TEntry>.Make(codec, fwdState, distance);
+                                    if (priority < heldPriority)
+                                    {
+                                        if (holding) statesToProcess.Enqueue(held, heldPriority);
+                                        held = item;
+                                        heldMove = move;
+                                        heldPriority = priority;
+                                        holding = true;
+                                    }
+                                    else statesToProcess.Enqueue(item, priority);
+                                }
+                            }
+                        }
+                    }
+                    fwdState.UndoMoveRestoreReachable(move, pull: true);
+                    Prof.Lap(Prof.T.Heuristic, ref t0);
+                }
+                else if (applied)
                 {
                     Prof.Inc(Prof.C.Children);
                     var newZHash = fwdState.GetZHash();
@@ -468,6 +625,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                         }
 
                         int pushDistance = fwdState.GetHeuristicPushDistance();
+                        HeuristicCalls++;
                         Prof.Lap(Prof.T.Heuristic, ref t0);
                         if (pushDistance < HeuristicDistances.Unreachable)
                         {
@@ -497,6 +655,13 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                 }
             }
 
+            // partial expansion: come back for the children that weren't added
+            if (minDeferred != int.MaxValue)
+            {
+                statesToProcess.Enqueue(QueueEntry<TEntry>.AsRequeued(toProcess), minDeferred);
+                Requeues++;
+            }
+
             // Expand the best child next, if nothing better is waiting in the queue (lowestPriority is a hint, it can
             // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
             if (holding)
@@ -505,6 +670,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                 {
                     next = held;
                     nextMove = heldMove;
+                    nextPriority = heldPriority;
                     hasNext = true;
                     Prof.Inc(Prof.C.ChildKept);
                 }
@@ -515,6 +681,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                 }
                 Prof.Lap(Prof.T.Enqueue, ref t0);
             }
+            if (!hasNext) Interlocked.Decrement(ref solver.fwdBusy);     // not holding a child: this thread is done
         }
     }
 
@@ -533,27 +700,59 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         bool hasNext = false;
         TEntry next;
         Move nextMove;
+        int nextPriority;
 
-        public long Expansions;     // states expanded by this thread
+        public long Expansions;     // states expanded by this thread (with partial expansion: incl. the repeated ones)
+        public long HeuristicCalls;
+        public long Requeues;       // partial expansion: parents put back into the queue
+
+        /// <summary>Puts the held child (if any) back into the queue (before a pause).</summary>
+        public void FlushHeld()
+        {
+            if (!hasNext) return;
+            statesToProcessBck.Enqueue(next, nextPriority);
+            hasNext = false;
+            Interlocked.Decrement(ref solver.bckBusy);     // it was counted as busy while holding
+        }
 
         public void SolveReverseOneStep()
         {
             long t0 = 0;
             Prof.Start(ref t0);
             bool fromHold = hasNext;
-            if (!fromHold && statesToProcessBck.Count == 0) { Prof.Lap(Prof.T.Idle, ref t0); return; }
+            if (!fromHold)
+            {
+                Interlocked.Increment(ref solver.bckBusy);     // before the dequeue, see CheckExhausted
+                if (statesToProcessBck.Count == 0)
+                {
+                    Interlocked.Decrement(ref solver.bckBusy);
+                    solver.CheckExhausted(ref solver.bckBusy, statesToProcessBck, "backward");
+                    Prof.Lap(Prof.T.Idle, ref t0);
+                    return;
+                }
+            }
 
             TEntry toProcess;
+            int threshold;      // partial expansion: the priority this state was popped at
             if (fromHold)
             {
                 toProcess = next;
+                threshold = nextPriority;
                 hasNext = false;
             }
             else
             {
-                toProcess = statesToProcessBck.Dequeue();
+                toProcess = statesToProcessBck.Dequeue(out threshold);
             }
-            if (!QueueEntry<TEntry>.IsValid(ref toProcess)) { Prof.Lap(Prof.T.Idle, ref t0); return; }
+            if (!QueueEntry<TEntry>.IsValid(ref toProcess))
+            {
+                // only after a dequeue (a held child is always valid): another thread took the last state
+                Interlocked.Decrement(ref solver.bckBusy);
+                solver.CheckExhausted(ref solver.bckBusy, statesToProcessBck, "backward");
+                Prof.Lap(Prof.T.Idle, ref t0);
+                return;
+            }
+            bool requeued = QueueEntry<TEntry>.IsRequeued(ref toProcess);
             var pulls = QueueEntry<TEntry>.Distance(ref toProcess) + 1;
 
             Prof.Lap(Prof.T.Dequeue, ref t0);
@@ -596,12 +795,87 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
             bckState.SaveReachable();   // the parent's table is valid here, restore it after each child
             Prof.Lap(Prof.T.GenMoves, ref t0);
 
+            int minDeferred = int.MaxValue;     // partial expansion: the lowest priority of the children not added
             for (int i = 0; i < moveCount; i++)
             {
                 Move move = moves[i];
                 bool applied = bckState.ApplyPullMove(move);
                 Prof.Lap(Prof.T.ApplyMove, ref t0);
-                if (applied)
+                if (applied && PartialExpansion)
+                {
+                    // partial expansion (see the comment at PartialExpansion)
+                    Prof.Inc(Prof.C.Children);
+                    var z = bckState.GetZHash();
+                    bool allowed = !PICorralPruningBackward || piCorral.Allows(bckState, move.BoxPos);
+                    if (allowed && PartialExpansionClaim && requeued && backwardVisitedStates.TryGetValue(z, out var stored))
+                    {
+                        // one of our deferred children (claimed in the visited table, not in the queue yet)?
+                        if (stored == move.encoded)
+                        {
+                            int pullDistance = bckState.GetHeuristicPullDistance();
+                            HeuristicCalls++;
+                            int distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+                            int priority = pullDistance * HeuristicWeight + distance;
+                            if (pullDistance >= HeuristicDistances.Unreachable || priority < threshold) { }    // dead, or queued in an earlier round
+                            else if (priority > threshold + PartialExpansionSlack) minDeferred = Math.Min(minDeferred, priority);
+                            else
+                            {
+                                var item = QueueEntry<TEntry>.Make(codec, bckState, distance);
+                                if (priority < heldPriority)
+                                {
+                                    if (holding) statesToProcessBck.Enqueue(held, heldPriority);
+                                    held = item;
+                                    heldMove = move;
+                                    heldPriority = priority;
+                                    holding = true;
+                                }
+                                else statesToProcessBck.Enqueue(item, priority);
+                            }
+                        }
+                    }
+                    else if (allowed && !backwardVisitedStates.ContainsKey(z))
+                    {
+                        if (forwardVisitedStates.ContainsKey(z))
+                        {
+                            if (backwardVisitedStates.TryAdd(z, move.encoded)) { solver.FoundMeetingState(z, bckState); return; }
+                        }
+                        else
+                        {
+                            int pullDistance = bckState.GetHeuristicPullDistance();
+                            HeuristicCalls++;
+                            if (pullDistance >= HeuristicDistances.Unreachable)
+                            {
+                                backwardVisitedStates.TryAdd(z, move.encoded);  // dead: don't evaluate it again
+                            }
+                            else
+                            {
+                                int distance = pulls + (move.IsSameBoxAsBefore ? 0 : PunishNotSameBox);
+                                int priority = pullDistance * HeuristicWeight + distance;
+                                if (priority > threshold + PartialExpansionSlack)
+                                {
+                                    // deferred (with PartialExpansionClaim: claimed in the visited table, unless another parent has it)
+                                    if (!PartialExpansionClaim || backwardVisitedStates.TryAdd(z, move.encoded)) minDeferred = Math.Min(minDeferred, priority);
+                                }
+                                else if (backwardVisitedStates.TryAdd(z, move.encoded))
+                                {
+                                    var item = QueueEntry<TEntry>.Make(codec, bckState, distance);
+                                    if (priority < heldPriority)
+                                    {
+                                        if (holding) statesToProcessBck.Enqueue(held, heldPriority);
+                                        held = item;
+                                        heldMove = move;
+                                        heldPriority = priority;
+                                        holding = true;
+                                    }
+                                    else statesToProcessBck.Enqueue(item, priority);
+                                }
+                            }
+                        }
+                    }
+                    bckState.UndoMoveRestoreReachable(move, pull: false);
+                    Prof.Lap(Prof.T.Heuristic, ref t0);
+                }
+                else if (applied)
                 {
                     Prof.Inc(Prof.C.Children);
                     var newZHash = bckState.GetZHash();
@@ -622,6 +896,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                             return;
                         }
                         int pullDistance = bckState.GetHeuristicPullDistance();
+                        HeuristicCalls++;
                         Prof.Lap(Prof.T.Heuristic, ref t0);
                         if (pullDistance < HeuristicDistances.Unreachable)
                         {
@@ -650,6 +925,13 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                 }
             }
 
+            // partial expansion: come back for the children that weren't added
+            if (minDeferred != int.MaxValue)
+            {
+                statesToProcessBck.Enqueue(QueueEntry<TEntry>.AsRequeued(toProcess), minDeferred);
+                Requeues++;
+            }
+
             // Expand the best child next, if nothing better is waiting in the queue (lowestPriority is a hint, it can
             // be a bit off, which only means we keep the child a bit less or more often). Otherwise it goes to the queue.
             if (holding)
@@ -658,6 +940,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                 {
                     next = held;
                     nextMove = heldMove;
+                    nextPriority = heldPriority;
                     hasNext = true;
                     Prof.Inc(Prof.C.ChildKept);
                 }
@@ -668,6 +951,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
                 }
                 Prof.Lap(Prof.T.Enqueue, ref t0);
             }
+            if (!hasNext) Interlocked.Decrement(ref solver.bckBusy);     // not holding a child: this thread is done
         }
     }
 

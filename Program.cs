@@ -151,6 +151,7 @@ class Program
         {
             Console.WriteLine($"Deterministic: {fwdExp:N0} forward + {bckExp:N0} backward = {fwdExp + bckExp:N0} expansions, " +
                 $"visited {solver.ForwardVisitedCount:N0} + {solver.BackwardVisitedCount:N0}");
+            if (solver.DeterministicDetails != null) Console.WriteLine($"Deterministic: {solver.DeterministicDetails}");
         }
         Prof.Report();
         return solver;
@@ -169,8 +170,9 @@ class Program
             await Task.Delay(500);
             PrintCurrentStats();
 
-            if (Process.GetCurrentProcess().WorkingSet64 > (12L << 30))
-            {    // 12GB
+            // 12GB; with the memory wipe on (the default), the solver keeps itself within its budget instead
+            if (!solver.MemoryWipeEnabled && Process.GetCurrentProcess().WorkingSet64 > (12L << 30))
+            {
                 throw new OutOfMemoryException();
             }
         }
@@ -214,11 +216,12 @@ class Program
             $" Active: {Num(solver.ForwardQueueCount)}|{Num(solver.BackwardQueueCount)}",
             $" ({Num(fwdActiveRate)}|{Num(bckActiveRate)}/s)",
             $" - Visited: {Num(solver.ForwardVisitedCount)}|{Num(solver.BackwardVisitedCount)}",
+            $", {solver.VisitedFill.forward,4:P0}|{solver.VisitedFill.backward,4:P0} full",
             $" ({Num(fwdVisitedRate)}|{Num(bckVisitedRate)}/s)",
             // $" LP: {solver.statesToProcess.lpd_counter}|{solver.statesToProcessBck.lpd_counter}",
             // $" AvgProbe: {Num((double)solver.forwardVisitedStates._probe_count / solver.forwardVisitedStates._findKeyOrEmpty_count)}|{Num((double)solver.backwardVisitedStates._probe_count / solver.backwardVisitedStates._findKeyOrEmpty_count)}",
             $" MaxPrio: {solver.ForwardMaxPriority}|{solver.BackwardMaxPriority}",
-            $" Slots/stash: {solver.VisitedTableStats}",
+            solver.WipeProgress is string wipe ? $" {wipe}" : "",
             "                "
         ));
 

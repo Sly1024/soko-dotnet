@@ -1205,9 +1205,10 @@ b1, b2, b1 ^ b2 and (b1 + b2) mod 2^s, and goes into the first empty slot. The s
 | 0-15  | the move                                                                                             |
 | 16-17 | the phase (which window)                                                                             |
 | 18-20 | the offset in the window (slot = home + offset)                                                      |
-| 21-63 | the key bits the home index doesn't give: phase 0 stores key >> s, the others b1 and bits [2s, 64)   |
+| 21-62 | the key bits the home index doesn't give: phase 0 stores key >> s, the others b1 and bits [2s, 64)   |
+| 63    | a mark for the memory wipe (Phase 21), not part of the entry                                         |
 
-That's 64 - s stored key bits, they fit if s >= 21 (minimum table: 2M slots). Given the slot index, the home is
+That's 64 - s stored key bits, they fit if s >= 22 (minimum table: 4M slots). Given the slot index, the home is
 index - offset, and b2 can be computed from the home and b1 in every phase (b2 = home, home ^ b1, home - b1). So the
 full key can be rebuilt, the comparison is exact: no extra false matches. A lookup computes, for each slot of the key's
 windows, the entry the key would have there (without the move), and compares it with the slot.
@@ -1250,6 +1251,91 @@ the keys before each resize, resizes happened at load 0.9, at the end 2^28 + 2^2
 The number of visited states at the 12 GB guard is not a good measure of this: the guard looks at the process working
 set, which the OS trims and which includes the old tables and queue arrays until a GC frees them. The same old build gave
 432M (2x6 threads) and 674M (2x4 threads), three runs of the new one 668M, 276M and 490M.
+
+## Phase 21 - Partial expansion (experiment, off) (Claude)
+Idea (Partial Expansion A*, Yoshizumi, Miura and Ishida 2000): most stored states are children that are never
+expanded (at the 12 GB limit, the queues hold ~2/3 of the visited states). A state popped at priority P only stores its
+children with priority <= P; the parent goes back into the queue at the lowest priority of the rest, and generates its
+children again when it's popped from there. Switches: `SOKO_PEA=k` (also store children up to P + k right away),
+`SOKO_PEA_CLAIM=1` (the deferred children go into the visited table right away, only their queue entries are deferred;
+the parent recognizes its own deferred children by the stored move). The queue entry got a "put back" flag
+(word 0 = `distance << 2 | requeued << 1 | 1`), `Dequeue` returns the priority it came from.
+
+Deterministic mode, k = 0 (visited = both sides, queue = what's left at the solution):
+
+| Level        | Baseline visited / queue / heuristic / time | Partial expansion            | + claim                      |
+|--------------|---------------------------------------------|------------------------------|------------------------------|
+| orig_43      | 0.90M / 0.26M / 0.9M / 2.6 s                | 4.70M / 1.83M / 24.0M / 51.6 s | 5.95M / 1.17M / 14.1M / 27.3 s |
+| orig_17      | 266K / 53K / 266K / 0.72 s                  | 187K / 39K / 615K / 1.07 s   | 245K / 37K / 527K / 0.98 s   |
+| orig_2       | 35.7K / 20.2K / 35.7K / 0.29 s              | 25.1K / 11.5K / 131K / 0.43 s | 36.1K / 7.6K / 79K / 0.37 s |
+| sokhard_92   | 4.86M / 0.41M / 4.9M / 12.9 s               | 4.32M / 0.48M / 16.0M / 29.9 s | 4.91M / 0.31M / 13.9M / 26.4 s |
+| original_12  | 12.37M / 8.91M / 12.4M / 32.0 s             | **0.37M / 0.28M** / 4.2M / 7.5 s | 1.90M / 0.33M / 3.5M / 7.0 s |
+| grigr2001_15 | 8.29M / 1.72M / 8.3M / 18.6 s               | 6.58M / 1.84M / 23.6M / 38.5 s | 6.40M / 1.21M / 14.8M / 25.7 s |
+| sasquatch_19 | 2.88M / 0.55M / 2.9M / 5.3 s                | 2.33M / 0.40M / 7.0M / 11.1 s | **1.91M / 0.28M** / 4.3M / 6.6 s |
+
+Usually 10-35% fewer stored states for 1.5-3x the heuristic calls (1.3-2.3x the time), and huge swings both ways
+(original_12 30x smaller, orig_43 5x bigger): changing which states are expanded when changes where the two searches
+meet, and with the LIFO buckets that's close to chaotic. With FIFO buckets orig_43 gets 58% smaller. Off by default.
+
+## Phase 22 - Memory wipe: continue instead of running out of memory (Claude)
+When memory gets tight, the solver doesn't stop any more: it forgets about half of its work and continues. (Idea and
+design: the author.) `MemoryWipe.cs`, on by default.
+
+All solver threads pause (each puts its held child back into the queue), then:
+1. **Drop**: each queue keeps its best buckets (the lowest priorities, `SOKO_WIPE_KEEP` = 0.5 of its states); the other
+   buckets are dropped whole, so their buffers are released (`IBucket.Clear`).
+2. **Mark**: from every kept queue state, the path back to its root is marked in the visited table (look up the move,
+   mark, undo the move - the same walk as rebuilding a solution), until a state that is already marked. These states
+   are needed to rebuild a solution. The mark is bit 63 of the quotient table's slot (that's why the minimum table is
+   2^22 slots now), the stash keeps its marks in a small set.
+3. **Wipe**, in place, without a second table (there's no memory for one):
+   * sweep: unmarked slots become empty, marked ones lose their mark;
+   * repair: the empty slots break the rule "the first empty slot on the way means the key is absent". So, in passes:
+     if a key has an empty slot before its own slot in its probe sequence, it moves there (re-encoded for its new
+     window/offset). Every move puts a key strictly earlier in its own sequence, so this ends; when a pass moves
+     nothing, lookups work again. Usually 2-4 passes;
+   * stash: a new stash, the marked keys of the old one are inserted again (most of them fit in the main table now).
+4. The solver continues. The tables keep their size, but have room again: no resize.
+
+The paused solver threads do steps 2-3 together with the thread that started the wipe (a small stop-the-world job
+runner: chunks of queue entries / table slots, claimed with `Interlocked.Increment`). While a wipe runs, the status line
+shows it: `WIPE #3: mark 45%, 6.2s`. After it, one line: `Memory wipe #11 (working set 8.0 GB): queues -31% (fwd -47%,
+bck -25%), visited -22% (fwd -32%, bck -17%), working set 8.0 GB -> 5.7 GB, 11.1 s (mark 9.1, wipe 1.7, GC 0.3)`.
+
+What's lost: the dropped queue states (and whatever is only reachable through them), and the duplicate detection for the
+wiped states (if they're reached again, they're expanded again).
+
+**When.** A watcher checks every 20 ms:
+* a visited table wants to double (load 0.9) and the new array wouldn't fit in the budget (the old and the new array are
+  both in memory during the copy): the tables ask before every resize (`QuotientHashTable.CanGrow`). If the answer is
+  no, the table doesn't grow (it runs fuller for a moment, the stash takes the overflow) and the watcher wipes at once.
+  A first version only watched the load from outside: a resize started just before the pause, and the working set went
+  over 12 GB during the wipe. Without the wipe, the same doubling (2^29 -> 2^30 slots, +8.6 GB on a 16 GB machine)
+  made the solver swap for minutes ("stuck");
+* the working set reaches the budget (at least 1M new states after the last wipe, so the GC can return the memory).
+
+Continuing is always better than stopping, so there is no limit on the number of wipes, and the hard 12 GB guard in
+Program only applies when the wipe is off. Switches: `SOKO_MEM_GB` (budget, default 11), `SOKO_WIPE_KEEP` (default
+0.5), `SOKO_NO_WIPE=1` (off, as before), `SOKO_WIPE_AT=x` (testing: wipe every time there are x million visited states).
+
+**Measurements.**
+* How much a wipe frees (orig_13, the better half of each queue kept, at 100M and 250M visited states): the kept
+  frontier plus its ancestors is ~51% of the visited states on both sides (the ancestors add only 17-23%), so a wipe
+  frees ~49% of the visited states and half of the queue entries. Marking took 2-14 s with 10 threads.
+* Correctness: no kept state ever lacked a path to its root. Deterministic mode with 1-2 forced wipes near the natural
+  size: orig_43 637,173 / 729,493 expansions instead of 637,133, orig_17 214K / 216K instead of 213K, solutions OK.
+  Wiping much too often (every 0.3M states on orig_43, which needs 0.9M) never finishes: the search keeps forgetting.
+* orig_13 (2x4 threads, 11 GB): 15 minutes with 10 wipes, not solved; later wipes keep 60-70% of the visited states, so
+  they come more often (every ~45 s, ~15-20 s each).
+* **orig_15: solved** (136 pushes, 586 moves) in 8:36 after 11 wipes, with the wipes at an 8 GB working set.
+
+**No solution.** A side whose queue is empty while none of its threads is expanding or holding a state has nothing
+left to search: the solver stops with "No solution found". (Not "there is none": a wipe may have dropped states, and in
+theory a hash collision can hide a state.) Each side counts its busy threads: a thread counts itself before it dequeues,
+and the check reads the busy count before the queue count, so a thread that just took the last state can't be missed.
+
+Status line: the visited tables' fill (`Visited: 57.4M| 120.6M,  43%| 45% full`) replaced the "Slots/stash" field;
+a table doubles at 90%.
 
 ## Test levels
 `levels/<pack>/` holds 18 popular level collections (1463 levels, downloaded as text from sourcecode.se): Microban I-IV,

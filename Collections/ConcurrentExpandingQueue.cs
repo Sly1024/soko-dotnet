@@ -40,6 +40,16 @@ public class ConcurrentExpandingQueue<T> : IBucket<T>
             return tailReserved - head;
         }
     }
+    public int Count => _tailCommitted - _head;
+
+    public T GetAt(int i) => _buffer[(_head + i) & (_buffer.Length - 1)];
+
+    public void Clear()
+    {
+        _buffer = new T[32];
+        _head = _tailReserved = _tailCommitted = 0;
+    }
+
     public void Enqueue(T item)
     {
         rwLock.AcquireReadLock();

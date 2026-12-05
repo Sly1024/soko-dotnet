@@ -24,10 +24,13 @@ public class DeterministicSolver<TEntry>(Level level, StateCodec codec) : Solver
     protected override int ForwardThreadCount => 1;
     protected override int BackwardThreadCount => 1;
     protected override bool UseLowestPriorityDetector => false;
+    protected override int PausingLoops => 1;
 
     public long ForwardExpansions { get; private set; }
     public long BackwardExpansions { get; private set; }
     public override (long forward, long backward)? DeterministicExpansions => (ForwardExpansions, BackwardExpansions);
+    private string details;
+    public override string DeterministicDetails => details;
 
     protected override Task Run(ForwardSolverThread[] fwdSolvers, BackwardSolverThread[] bckSolvers)
     {
@@ -39,6 +42,7 @@ public class DeterministicSolver<TEntry>(Level level, StateCodec codec) : Solver
             {
                 while (!Finished)
                 {
+                    if (pauseRequested) { PauseHere(() => { fwd.FlushHeld(); bck.FlushHeld(); }); continue; }   // memory wipe
                     fwd.SolveForwardOneStep();
                     if (Finished) break;
                     bck.SolveReverseOneStep();
@@ -48,6 +52,8 @@ public class DeterministicSolver<TEntry>(Level level, StateCodec codec) : Solver
             {
                 ForwardExpansions = fwd.Expansions;
                 BackwardExpansions = bck.Expansions;
+                details = $"heuristic {fwd.HeuristicCalls + bck.HeuristicCalls:N0}, parents put back {fwd.Requeues + bck.Requeues:N0}, " +
+                    $"queue at the end {ForwardQueueCount:N0} + {BackwardQueueCount:N0}";
             }
         });
     }
