@@ -52,6 +52,8 @@ public abstract class Solver
 
     // PI-corral pruning in the forward search (see PICorral.cs). orig_43: ~7M instead of ~110M visited states (3s vs 55s).
     public static readonly bool PICorralPruning = true;
+    // Deadlock patterns learned from dead PI-corrals, checked for every new child (DeadlockPatterns.cs). SOKO_NO_PATTERNS=1: off.
+    public static readonly bool DeadlockPatterns = Environment.GetEnvironmentVariable("SOKO_NO_PATTERNS") == null;
     // The backward search could drop predecessors from which the forward search (with PI-corral pruning) wouldn't push
     // the box: valid, but those are exactly the states the forward search visits all the time, so the two searches meet
     // later. orig_4: not solved in 400s (forward search 233M states) instead of 43s. Off.
@@ -120,6 +122,8 @@ public abstract class Solver
     public virtual bool MemoryWipeEnabled { get; protected set; }
     /// <summary>While a memory wipe runs: its phase, progress and time so far (for the status line), otherwise null.</summary>
     public virtual string WipeProgress => null;
+    /// <summary>Deadlock patterns learned and children pruned by them (null if off).</summary>
+    public virtual string DeadlockPatternStats => null;
 }
 
 public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver where TEntry : struct
@@ -136,12 +140,16 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
 
     public ConcurrentBucketedPriorityQueue<TEntry> statesToProcess;
     public ConcurrentBucketedPriorityQueue<TEntry> statesToProcessBck;
+    public DeadlockPatternStore deadlockPatterns;      // null if DeadlockPatterns is off
+    private ForwardSolverThread[] forwardThreads;
 
     // overridden by DeterministicSolver
     protected virtual int ForwardThreadCount => NumSolverThreadsPerSide;
     protected virtual int BackwardThreadCount => NumSolverThreadsPerSide;
     protected virtual bool UseLowestPriorityDetector => true;
 
+    public override string DeadlockPatternStats => deadlockPatterns == null ? null :
+        $"{deadlockPatterns.Count:N0} learned, {(forwardThreads ?? []).Sum(t => t.PatternMatches):N0} children pruned";
     public override int ForwardQueueCount => statesToProcess.Count;
     public override int BackwardQueueCount => statesToProcessBck.Count;
     public override int ForwardVisitedCount => forwardVisitedStates.Count;
@@ -184,6 +192,8 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         statesToProcess = new(lowestPriorityDetector: UseLowestPriorityDetector);
         statesToProcessBck = new(lowestPriorityDetector: UseLowestPriorityDetector);
 
+        deadlockPatterns = DeadlockPatterns ? new DeadlockPatternStore(level.table.Length) : null;
+
         var fwdSolvers = new ForwardSolverThread[ForwardThreadCount];
         var bckSolvers = new BackwardSolverThread[BackwardThreadCount];
 
@@ -224,6 +234,7 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         // any state works as the thread's working state: every expansion loads its state from the queue entry
         for (int i = 0; i < bckSolvers.Length; i++)
             bckSolvers[i] = new BackwardSolverThread(this, new State(firstEndState));
+        forwardThreads = fwdSolvers;
 
         return (fwdSolvers, bckSolvers);
     }
@@ -420,7 +431,9 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
         readonly StateTable backwardVisitedStates = solver.backwardVisitedStates;
         readonly Move[] moves = new Move[fwdState.MaxMoves];   // reused for every expansion, no allocation
         readonly int[] boxes = new int[fwdState.BoxList.Length];
-        readonly PICorralPruner piCorral = new(fwdState.Level);
+        readonly PICorralPruner piCorral = new(fwdState.Level, solver.deadlockPatterns);
+        readonly DeadlockPatternStore deadlockPatterns = solver.deadlockPatterns;
+        public long PatternMatches;
 
         // The best child of the last expansion, kept for this thread instead of going through the queue (see the end of
         // SolveForwardOneStep). Expanding it next only needs applying its move (the working state is its parent), and
@@ -534,6 +547,18 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
             {
                 Move move = moves[i];
                 bool applied = fwdState.ApplyPushMove(move);
+                if (applied && deadlockPatterns != null)
+                {
+                    // dead by a learned pattern? (the player stands where the box was)
+                    Prof.Inc(Prof.C.PatternChecks);
+                    if (deadlockPatterns.Matches(fwdState.reachable.table, move.NewBoxPos, move.BoxPos))
+                    {
+                        fwdState.UndoMoveRestoreReachable(move, pull: true);
+                        applied = false;
+                        PatternMatches++;
+                        Prof.Inc(Prof.C.PatternMatched);
+                    }
+                }
                 Prof.Lap(Prof.T.ApplyMove, ref t0);
                 if (applied && PartialExpansion)
                 {

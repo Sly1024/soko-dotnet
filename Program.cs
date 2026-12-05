@@ -140,6 +140,7 @@ class Program
         PrintCurrentStats();
         Console.WriteLine();
         Console.WriteLine("Time: " + watch.Elapsed);
+        if (solver.DeadlockPatternStats is string patterns) Console.WriteLine($"Deadlock patterns: {patterns}");
 
         foreach (var e in errors)
         {

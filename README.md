@@ -1337,8 +1337,97 @@ and the check reads the busy count before the queue count, so a thread that just
 Status line: the visited tables' fill (`Visited: 57.4M| 120.6M,  43%| 45% full`) replaced the "Slots/stash" field;
 a table doubles at 90%.
 
+## Phase 23 - Deadlock patterns from corral deadlocks (Claude)
+The idea (the author's): store the box positions that make a corral deadlock, and check new states against them,
+instead of finding the same deadlock again and again.
+
+**Measured first** (deterministic, profiling build; new: the PI-corral time is its own section, freeze check counters):
+
+| | original_12 | original_9 | orig_43 |
+|---|---:|---:|---:|
+| PI-corral pruning, share of the thread time | 5.1% | 7.6% | 9.9% |
+| corral deadlocks found / expansion | 1.2% | 2.0% | 1.4% |
+| freeze checks / expansion | 4.7 | 1.3 | 2.1 |
+| freeze recursion steps / check | 3.6 | 1.8 | 2.0 |
+
+The freeze check is cheap (it starts at the moved box and stops after a few steps), so storing its patterns isn't worth
+it. The PI-corral pruning isn't expensive either, so computing the corrals incrementally wouldn't gain much (and an
+expanded state comes from the queue, not from its parent, so there is usually nothing to update). But the corral
+deadlocks are found again and again: a deterministic run finds the same 3-4 deadlocks 40-70 thousand times (orig_12,
+orig_9), original_11 1.4M times (64 distinct). Each time, a dead state was generated, hashed, evaluated by the
+heuristic, stored in the visited table, queued, and expanded, only to find out it has no children.
+
+**Before that, three smaller changes:**
+* PI-corral refactor: the corral areas come from `PlayerReachable.CalculateRooms` (now numbering the rooms in a copy of
+  the reachable table, so the table stays valid), the sets are `MarkedList`s (list + lookup, O(1) reset), no
+  try/finally. Identical search, 2-5% faster.
+* The freeze check's dead-cell rule (from the wiki): a box is also blocked along an axis if both sides are dead cells;
+  a pull that would put the box on a (pull) dead cell is impossible. Rarely fires (a box with dead cells on both sides
+  is usually on a dead cell itself): 23 of 25 levels identical, original_72 -1.3%.
+* A bug in `MarkedList.UnmarkPos`: removing the last item left it marked. The freeze check unmarks a box it found
+  pushable; the "ghost" then counted as blocked, which could make a neighbour look frozen (a false deadlock). 22 of 25
+  levels identical, original_12 -0.3%.
+
+**The pattern.** A set of box cells B and an area A (the corral: enclosed by B and walls). If every cell of B holds a box
+and the player is outside A, the state is dead:
+* no box of B can ever be pushed: a push from outside goes onto a wall, a box of B or a dead cell, and the player can't
+  get into A while B stands (only walls and boxes of B are next to A);
+* at least one box of B is off a goal (only such deadlocks are stored: if the only work left is an empty goal inside A,
+  a box standing inside A in another state could fill it).
+
+Other boxes don't matter, they could only block more - not even boxes inside A. So a pattern also matches states where
+the corral isn't a PI-corral, or isn't the smallest one.
+
+**Learning.** Every PI-corral that needs work is now checked, not only the one with the fewest boxes: if it has no legal
+inward push, the state is dead. Then the pattern is **shrunk**: a box is removed while (1) the area stays enclosed
+without it (none of its neighbours is outside: its cell joins the area), (2) the rest is still dead (every push from
+outside goes onto a wall, a pattern box or a dead cell), and (3) a box off a goal is left. Without this, original_44 had
+667 patterns, 659 of them the same one-box corral (the box at (8,5) sealing off the left half of the level), each with
+1-3 other boxes that happened to stand inside the area and so counted as corral boxes. With shrinking: 9 patterns.
+
+**Checking.** For every new forward child (after the freeze check, before the hash and the heuristic): the patterns
+that contain the cell the box was pushed to. All their cells must hold a box (the box marks of the child's reachable
+table, no bitmap to build), and the cell the box came from - where the player stands now - must be outside the area (a
+bitmap per pattern). The backward search doesn't need them: every backward state can reach the goal.
+
+**The store** (`DeadlockPatterns.cs`) is shared by the forward threads: per cell, an immutable array of the patterns
+that contain it. Adding a pattern replaces the arrays of its cells (copy + CAS, retried if another thread was faster);
+readers read the array once and never wait. A reader may see a new pattern on some cells and not yet on others: it only
+misses a pruning, a pattern is valid whenever it's seen. The levels have 0-21 patterns, ~100 bytes each.
+`SOKO_NO_PATTERNS=1` turns it off; the end of a run prints `Deadlock patterns: 21 learned, 15,457 children pruned`.
+
+**Result** (deterministic, 25 levels, all solutions verified): fewer expansions on 10 levels (original_7 -19%,
+original_2 -9%, original_80 -9%, original_5 -7%, the others -0.05% to -5%), identical on 15; original_44 +2.6%. Time
+about the same (229.6 s -> 232.0 s in total: the check costs about what it saves on these small levels). The bigger effect is memory: many dead
+states used to sit in the visited table and the queue without ever being expanded:
+
+| Level | children pruned | forward visited | forward queue at the end |
+|---|---:|---:|---:|
+| original_51 | 3.6M | 6.24M -> 5.45M (-13%) | 3.82M -> 3.03M (-21%) |
+| original_26 | 648K | 4.32M -> 4.16M (-4%) | 1.42M -> 1.31M (-8%) |
+| original_44 | 3.2M | 34.5M -> 32.3M (-6%) | |
+
+("children pruned" counts repeats too: a dead state generated again used to be rejected by the visited table.)
+
+**Next:** corral deadlocks that a PI-corral check can't prove (I-corrals that aren't PI, corrals that can be entered but
+not solved): a small search over the corral's boxes alone, as YASS does. Expensive, so its results would go into the
+same pattern store.
+
 ## Test levels
 `levels/<pack>/` holds 18 popular level collections (1463 levels, downloaded as text from sourcecode.se): Microban I-IV,
 Sasquatch I-III, Grigr 2001, SokEvo, SokHard, the Cosmos sets, Yoshio Murase's, Original & Extra and Boxxle 1. One run
 each (12 threads, 30 s limit): 1055 solved in < 0.5 s, 123 in 0.5-2 s, 61 in 2-10 s, 23 in 10-30 s, 182 timed out,
 19 too big for the encoding. `sokhard` is the best source of mid-range levels (122 of 169 take 0.5-10 s).
+
+## Benchmark
+`tools/benchmark.ps1` runs a level collection one level at a time with a time limit per level. The default is the
+standard benchmark: the 90 original (XSokoban) levels, 10 minutes each (statistics of other solvers:
+[sokoban-solver-statistics](https://sokoban-solver-statistics.sourceforge.io/statistics/XSokoban/Charts.html)).
+One tab-separated line per level goes to `benchmarks/` (status, solve time, pushes, moves, wipes, peak working set),
+`-Resume` continues an interrupted run, `-Levels 1,2,3` runs only those, any other argument goes to the solver
+(`--deterministic`).
+
+First run: **44 of 90 solved** in 8.3 hours (28 under 10 s; the 46 timeouts took 7.7 h of it), no crashes, no wrong solutions; peaks 8-9.1 GB (the budget triggers a wipe, it's not a hard limit). For comparison:
+Festival, Sokolution and Takaken solve 90, YASS 89, Rolling Stone 57. The multithreaded times are noisy (original_55:
+0.5 s in one run, not solved in 120 s in the next), so changes that keep the search the same are compared in
+deterministic mode, on the levels that finish in reasonable time there (`tools/fast_levels.txt`).
