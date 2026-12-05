@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 
 namespace soko;
 
@@ -21,57 +20,53 @@ namespace soko;
  *
  * "Legal" pushes exclude pushes onto dead cells. Treating a push as legal when it isn't (e.g. it creates a freeze deadlock)
  * only makes the check stricter, so it stays safe.
+ *
+ * The rooms (the corral areas) are numbered by PlayerReachable.CalculateRooms in a copy of the reachable table; all
+ * lookups go to that copy. The sets (corral boxes, merged rooms, the best corral's boxes) are MarkedLists: a list plus an
+ * "is it in the set" lookup, both cleared in O(1).
  */
 public class PICorralPruner
 {
     readonly Level level;
     readonly int[] off;
-    readonly int len;
 
-    // corral components of the unreachable free cells
-    readonly int[] compOf;       // valid if compEpoch[pos] == epoch
-    readonly int[] compEpoch;
-    int epoch = 0;
-    readonly List<List<int>> compCells = [];
-    int numComps;
-    readonly int[] stack;
+    // the rooms of the current state: a copy of the reachable table with the rooms numbered (CalculateRooms)
+    readonly int[] rooms;
+    int playerValue;    // rooms[pos] == playerValue: reachable; playerValue + 1 + r: room r; WALL / BOX
+    int numRooms;
 
     // per evaluation
-    readonly bool[] inSet;            // [comp]
-    readonly bool[] isCorralBox;      // [pos], reset after each evaluation
-    readonly List<int> corralBoxes = [];
-    readonly List<int> bestBoxes = [];
-    readonly List<int> mergedComps = [];
+    readonly MarkedList merged;     // the rooms of the corral (by room number)
+    MarkedList corral;              // the corral's boxes (by position)
+    MarkedList best;                // the boxes of the best PI-corral so far (swapped with `corral`, no copying)
 
     public PICorralPruner(Level level)
     {
         this.level = level;
-        len = level.table.Length;
+        int len = level.table.Length;
         off = [-1, 1, -level.width, level.width];
-        compOf = new int[len];
-        compEpoch = new int[len];
-        stack = new int[len];
-        inSet = new bool[len];
-        isCorralBox = new bool[len];
+        rooms = new int[len];
+        merged = new MarkedList(len, len);
+        int numBoxes = level.boxPositions.Length;
+        corral = new MarkedList(len, numBoxes);
+        best = new MarkedList(len, numBoxes);
     }
 
     /// <summary>
     /// Restricts the moves to the boxes of the best PI-corral, if there is one that needs work.
-    /// The reachable map of the state must be valid (it is, right after move generation).
+    /// The reachable map of the state must be valid (it is, right after move generation), and stays valid.
     /// </summary>
     /// <returns>the new number of moves (0 = corral deadlock)</returns>
     public int Prune(State state, Move[] moves, int count)
     {
         if (count <= 1) return count;
-        if (!FindBestPICorral(state) || bestBoxes.Count == state.BoxList.Length) return count;
+        if (!FindBestPICorral(state) || best.count == state.BoxList.Length) return count;
 
-        foreach (var b in bestBoxes) isCorralBox[b] = true;
         int n = 0;
         for (int i = 0; i < count; i++)
         {
-            if (isCorralBox[moves[i].BoxPos]) moves[n++] = moves[i];
+            if (best.IsMarked(moves[i].BoxPos)) moves[n++] = moves[i];
         }
-        foreach (var b in bestBoxes) isCorralBox[b] = false;
 
         Prof.Inc(Prof.C.PICorralPruned);
         Prof.Inc(Prof.C.PICorralPrunedMoves, count - n);
@@ -87,143 +82,105 @@ public class PICorralPruner
     public bool Allows(State state, int boxPos)
     {
         if (!FindBestPICorral(state)) return true;
-        foreach (var b in bestBoxes) if (b == boxPos) return true;
-        return false;
+        return best.IsMarked(boxPos);
     }
 
-    /// <summary>Finds the PI-corral that needs work with the fewest boxes, its boxes are in bestBoxes.</summary>
+    /// <summary>Finds the PI-corral that needs work with the fewest boxes, its boxes are in `best`.</summary>
     private bool FindBestPICorral(State state)
     {
-        var reachable = state.reachable;
-        var table = reachable.table;
+        best.ResetMarked();
+        numRooms = state.reachable.CalculateRooms(rooms, out playerValue);
+        if (numRooms == 0) return false;
+
         var boxes = state.BoxList;
-
-        bestBoxes.Clear();
-        FindComponents(reachable, table);
-        if (numComps == 0) return false;
-
         int bestSize = int.MaxValue;
-        for (int c = 0; c < numComps; c++)
+        for (int r = 0; r < numRooms; r++)
         {
-            if (Evaluate(c, reachable, table, boxes, out bool needsWork) && needsWork && corralBoxes.Count < bestSize)
+            if (Evaluate(r, boxes, out bool needsWork) && needsWork && corral.count < bestSize)
             {
-                bestSize = corralBoxes.Count;
-                bestBoxes.Clear();
-                bestBoxes.AddRange(corralBoxes);
-                if (bestSize == 1) { ClearCorralBoxes(); break; }
+                bestSize = corral.count;
+                (best, corral) = (corral, best);
+                if (bestSize == 1) break;
             }
-            ClearCorralBoxes();
         }
-        return bestBoxes.Count > 0;
+        return best.count > 0;
     }
 
-    private void FindComponents(PlayerReachable reachable, int[] table)
+    /// <summary>The room number of the cell, -1 if it's not in a room (reachable, wall or box).</summary>
+    private int Room(int pos)
     {
-        epoch++;
-        numComps = 0;
-        int w = level.width;
-        for (int pos = w; pos < len - w; pos++)
+        int r = rooms[pos] - playerValue - 1;     // WALL / BOX: a large positive number, never below numRooms
+        return (uint)r < (uint)numRooms ? r : -1;
+    }
+
+    /// <summary>The corral's boxes: the boxes next to a cell of the merged rooms (in the order of the box list).</summary>
+    private void FindCorralBoxes(int[] boxes)
+    {
+        corral.ResetMarked();
+        foreach (var b in boxes)
         {
-            if (compEpoch[pos] == epoch || table[pos] >= PlayerReachable.BLOCKED || reachable[pos]) continue;
-            // new component
-            if (compCells.Count <= numComps) compCells.Add([]);
-            var cells = compCells[numComps];
-            cells.Clear();
-            int sp = 0;
-            compEpoch[pos] = epoch; compOf[pos] = numComps; stack[sp++] = pos;
-            while (sp > 0)
+            for (int k = 0; k < 4; k++)
             {
-                int p = stack[--sp];
-                cells.Add(p);
-                for (int k = 0; k < 4; k++)
-                {
-                    int q = p + off[k];
-                    if (compEpoch[q] == epoch || table[q] >= PlayerReachable.BLOCKED || reachable[q]) continue;
-                    compEpoch[q] = epoch; compOf[q] = numComps; stack[sp++] = q;
-                }
+                int r = Room(b + off[k]);
+                if (r >= 0 && merged.IsMarked(r)) { corral.MarkPos(b); break; }
             }
-            numComps++;
         }
     }
 
-    private int Comp(int pos) => compEpoch[pos] == epoch ? compOf[pos] : -1;
-
-    private void ClearCorralBoxes()
-    {
-        foreach (var b in corralBoxes) isCorralBox[b] = false;
-        corralBoxes.Clear();
-    }
-
-    /// <summary>Is the corral (component `start`, merged with neighbouring corrals if needed) a PI-corral?</summary>
-    private bool Evaluate(int start, PlayerReachable reachable, int[] table, int[] boxes, out bool needsWork)
+    /// <summary>
+    /// Is the corral of room `start` (merged with neighbouring rooms if needed) a PI-corral? Its boxes are in `corral`.
+    /// </summary>
+    private bool Evaluate(int start, int[] boxes, out bool needsWork)
     {
         needsWork = false;
-        var merged = mergedComps;    // reused, no allocation per evaluation
-        merged.Clear();
-        merged.Add(start);
-        inSet[start] = true;
-        try
+        merged.ResetMarked();
+        merged.MarkPos(start);
+
+        for (int round = 0; round < numRooms; round++)
         {
-            for (int round = 0; round < numComps; round++)
+            FindCorralBoxes(boxes);
+            int mergeWith = -1;
+            for (int i = 0; i < corral.count && mergeWith < 0; i++)
             {
-                // the corral's boxes: boxes next to a cell of the corral
-                ClearCorralBoxes();
-                foreach (var b in boxes)
+                int b = corral.list[i];
+                for (int k = 0; k < 4; k++)
                 {
-                    for (int k = 0; k < 4; k++)
+                    int p = b - off[k], t = b + off[k];
+                    int pr = Room(p), tr = Room(t);
+                    if (pr >= 0 && merged.IsMarked(pr)) continue;                               // pushed from inside: not a first push
+                    if (rooms[p] == PlayerReachable.WALL || corral.IsMarked(p)) continue;        // no room for the player
+                    if (rooms[t] == PlayerReachable.WALL || corral.IsMarked(t) || level.pushDeadCells[t]) continue;  // impossible / illegal
+
+                    if (tr >= 0 && merged.IsMarked(tr))     // inward
                     {
-                        int c = Comp(b + off[k]);
-                        if (c >= 0 && inSet[c]) { isCorralBox[b] = true; corralBoxes.Add(b); break; }
+                        if (rooms[p] == playerValue) continue;      // the player can do it now
+                        if (pr < 0) return false;                   // blocked by an outside box
+                        mergeWith = pr;                             // the player would push from another corral
                     }
-                }
-
-                int mergeWith = -1;
-                bool ok = true;
-                foreach (var b in corralBoxes)
-                {
-                    for (int k = 0; k < 4 && ok && mergeWith < 0; k++)
+                    else                                    // outward
                     {
-                        int p = b - off[k], t = b + off[k];
-                        int pc = Comp(p), tc = Comp(t);
-                        if (pc >= 0 && inSet[pc]) continue;                  // pushed from inside: not a first push
-                        if (table[p] == PlayerReachable.WALL || isCorralBox[p]) continue;  // no room for the player
-                        if (table[t] == PlayerReachable.WALL || isCorralBox[t] || level.pushDeadCells[t]) continue;  // impossible / illegal
-
-                        bool inward = tc >= 0 && inSet[tc];
-                        if (inward)
-                        {
-                            if (reachable[p]) continue;                       // the player can do it now
-                            if (pc >= 0) mergeWith = pc;                      // the player would push from another corral
-                            else ok = false;                                  // blocked by an outside box
-                        }
-                        else
-                        {
-                            if (tc >= 0) mergeWith = tc;                      // pushed into another corral
-                            else ok = false;                                  // pushed out of the corral: not an I-corral
-                        }
+                        if (tr < 0) return false;                   // pushed out of the corral: not an I-corral
+                        mergeWith = tr;                             // pushed into another corral
                     }
-                    if (!ok || mergeWith >= 0) break;
+                    break;
                 }
-
-                if (!ok) return false;
-                if (mergeWith < 0)
-                {
-                    // PI-corral: does it need work?
-                    foreach (var b in corralBoxes)
-                        if (!level.table[b].has(Cell.Goal)) { needsWork = true; return true; }
-                    foreach (var c in merged)
-                        foreach (var cell in compCells[c])
-                            if (level.table[cell].has(Cell.Goal)) { needsWork = true; return true; }
-                    return true;
-                }
-                merged.Add(mergeWith);
-                inSet[mergeWith] = true;
             }
-            return false;
+
+            if (mergeWith < 0)
+            {
+                // PI-corral: does it need work? (a goal in one of its rooms is always empty: the rooms are free cells)
+                for (int i = 0; i < corral.count; i++)
+                    if (!level.table[corral.list[i]].has(Cell.Goal)) { needsWork = true; return true; }
+                foreach (var g in level.goalPositions)
+                {
+                    int r = Room(g);
+                    if (r >= 0 && merged.IsMarked(r)) { needsWork = true; return true; }
+                }
+                return true;
+            }
+
+            merged.MarkPos(mergeWith);
         }
-        finally
-        {
-            foreach (var c in merged) inSet[c] = false;
-        }
+        return false;
     }
 }

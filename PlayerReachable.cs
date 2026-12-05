@@ -78,32 +78,40 @@ public class PlayerReachable
         valid = true;
     }
 
-    public int CalculateRooms()
+    /// <summary>
+    /// Numbers the rooms (the free cells the player can't reach, one number per connected area) in `rooms`, a copy of
+    /// this table: WALL / BOX stay, the player's cells hold `playerValue`, the cells of room r hold playerValue + 1 + r.
+    /// This table stays valid (numbering the rooms in place would leave the player's area with an old number, and the
+    /// next reachable check would have to fill it again).
+    /// </summary>
+    /// <returns>the number of rooms</returns>
+    public int CalculateRooms(int[] rooms, out int playerValue)
     {
-        // make sure we don't overflow while computing rooms => force clearing the table
-        if (currentReachable + table.Length / 2 >= MAX_REACHABLE)
+        // the room numbers must stay below BLOCKED: if they wouldn't, start the numbering over (rare)
+        if (currentReachable + table.Length >= MAX_REACHABLE)
         {
-            currentReachable = MAX_REACHABLE;
+            ClearTable();
+            currentReachable = 0;
             valid = false;
         }
+        CalculateReachableMap();
 
-        // if the current table is valid, we already have 1 room in which the player is!
-        if (!valid) CalculateReachableMap();
-
-        int minReachable = currentReachable;
+        Array.Copy(table, rooms, table.Length);
+        playerValue = currentReachable;
+        int next = playerValue;
 
         // minor optimization, start in the second row, first one is full WALL, also stop before the last row
-        for (var i = width; i < table.Length - width; i++)
+        for (var i = width; i < rooms.Length - width; i++)
         {
-            if (table[i] < minReachable)    // skip walls, boxes and already filled rooms
+            // free and not reachable: stale numbers of earlier fills are all below the player's (WALL / BOX are above,
+            // the rooms filled so far too)
+            if (rooms[i] < playerValue)
             {
-                filler.Fill(table, width, i, ++currentReachable);
+                filler.Fill(rooms, width, i, ++next);
             }
         }
 
-        valid = false;  // player's room is now not @currentReachable, we could restore if needed
-
-        return minReachable;
+        return next - playerValue;
     }
 
     public bool this[int idx] => table[idx] == currentReachable;
