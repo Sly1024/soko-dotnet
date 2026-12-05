@@ -522,7 +522,9 @@ public partial class Solver<TEntry>(Level level, StateCodec codec) : Solver wher
             if (!forced)
             {
                 moveCount = fwdState.GetPossiblePushMoves(lastMove, moves);
+                Prof.Lap(Prof.T.GenMoves, ref t0);
                 if (PICorralPruning) moveCount = piCorral.Prune(fwdState, moves, moveCount);
+                Prof.Lap(Prof.T.PICorral, ref t0);
             }
             fwdState.SaveReachable();   // the parent's table is valid here, restore it after each child
             Prof.Lap(Prof.T.GenMoves, ref t0);

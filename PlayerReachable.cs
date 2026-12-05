@@ -355,8 +355,10 @@ public class PlayerReachable
     public bool isBoxPushDeadLocked(int boxPos)
     {
         markedPositions.ResetMarked();
+        Prof.Inc(Prof.C.FreezeChecks);
 
         if (isBoxPushable(boxPos)) return false;
+        Prof.Inc(Prof.C.FreezeDeadlocks);   // (or all frozen boxes on goals, see below)
 
         // we have a list of non-movable boxes, need to check if they're all on goal positions
         var blockedBoxes = markedPositions.list;
@@ -419,6 +421,7 @@ public class PlayerReachable
     // if this returns false, we need the participating boxes to be marked!
     private bool isBoxPushable(int boxPos)
     {
+        Prof.Inc(Prof.C.FreezeSteps);
         if (markedPositions.IsMarked(boxPos)) return false;
 
         // if it's free either horizontally or vertically, then it's movable
