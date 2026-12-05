@@ -43,11 +43,12 @@ public class MarkedList
     public void UnmarkPos(int pos)
     {
         var idx = index[pos] - currentMarkedMin;
-        index[pos] = 0;
 
+        // move the last item into the gap; clear pos AFTER that: if pos is the last item, the move would mark it again
         var lastItem = list[--count];
         index[lastItem] = currentMarkedMin + idx;
         list[idx] = lastItem;
+        index[pos] = 0;
     }
 
     public bool IsMarked(int pos)
