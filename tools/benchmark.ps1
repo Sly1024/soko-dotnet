@@ -19,6 +19,7 @@
     .\tools\benchmark.ps1 -Levels 1,2,3,4,9                # only these levels
     .\tools\benchmark.ps1 -Resume -Out benchmarks\original-20261205-2200.tsv   # continue an interrupted run
     $env:SOKO_MEM_GB = '8'; .\tools\benchmark.ps1          # solver switches are environment variables, as usual
+    .\tools\benchmark.ps1 --deterministic                  # any other argument goes to the solver
 #>
 param(
     [string]$LevelDir = 'levels\original',
@@ -64,7 +65,9 @@ $envs = (Get-ChildItem Env: | Where-Object { $_.Name -like 'SOKO_*' } | ForEach-
 $levelList = @(($Levels -join ',') -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { [int]$_ })
 $numbers = if ($levelList.Count -gt 0) { $levelList } else { $From..$To }
 $which = if ($levelList.Count -gt 0) { "$Prefix$($levelList -join ',')" } else { "$Prefix$From..$To" }
-Write-Host "Levels $which, $TimeoutSec s each, commit $commit $envs"
+# the arguments the script doesn't know go to the solver (e.g. --deterministic, --no-goal-room)
+$solverArgs = @($args)
+Write-Host "Levels $which, $TimeoutSec s each, commit $commit $envs $($solverArgs -join ' ')"
 Write-Host "Results: $Out"
 Write-Host ''
 
@@ -79,7 +82,7 @@ foreach ($i in $numbers) {
     Get-Process soko -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $exe -ArgumentList "`"$file`"" -NoNewWindow -PassThru -RedirectStandardOutput $tmp
+    $p = Start-Process -FilePath $exe -ArgumentList (@("`"$file`"") + $solverArgs) -NoNewWindow -PassThru -RedirectStandardOutput $tmp
     $peak = 0
     $timedOut = $false
     while (-not $p.WaitForExit(1000)) {

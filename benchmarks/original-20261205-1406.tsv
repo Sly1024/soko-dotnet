@@ -1,0 +1,28 @@
+﻿level	status	solve_s	wall_s	pushes	moves	wipes	peak_mb
+original_1	OK	0.08	0.2	97	190	0	
+original_2	OK	0.14	0.2	135	406	0	
+original_3	OK	0.22	0.3	144	401	0	
+original_5	OK	0.2	0.3	151	519	0	
+original_6	OK	0.19	0.3	116	382	0	
+original_7	OK	0.22	0.3	96	317	0	
+original_9	OK	2.86	3	253	664	0	250
+original_12	OK	0.73	0.8	226	815	0	
+original_17	OK	0.39	0.5	221	549	0	
+original_19	OK	7.41	7.6	324	1088	0	731
+original_26	OK	5	5.1	215	604	0	394
+original_38	OK	0.1	0.2	87	413	0	
+original_43	OK	2.25	2.4	154	776	0	254
+original_44	OK	21.8	22	195	799	0	2207
+original_51	OK	1.52	1.6	134	455	0	231
+original_53	OK	0.18	0.3	194	800	0	
+original_72	OK	0.86	1	300	991	0	
+original_73	OK	15.75	16	477	1488	0	1774
+original_77	OK	0.24	0.3	178	365	0	
+original_78	OK	0.09	0.2	138	405	0	
+original_79	OK	0.85	1	180	531	0	
+original_80	OK	0.35	0.5	235	418	0	
+original_82	OK	2.4	2.5	159	518	0	272
+original_83	OK	0.22	0.3	216	555	0	
+original_84	OK	0.08	0.2	155	404	0	
+original_86	OK	11.5	11.7	136	554	0	759
+original_87	OK	0.64	0.8	267	1173	0	
