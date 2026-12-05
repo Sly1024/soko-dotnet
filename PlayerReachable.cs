@@ -424,15 +424,21 @@ public class PlayerReachable
         Prof.Inc(Prof.C.FreezeSteps);
         if (markedPositions.IsMarked(boxPos)) return false;
 
+        // An axis is blocked if there's a wall on either side, or a dead cell on BOTH sides (pushing the box either way
+        // would put it on a dead cell), or a box on either side that is blocked itself (checked below).
+        var cells = level.table;
+        var w = width;
+        bool hDead = cells[boxPos - 1].has(Cell.PushDeadCell) && cells[boxPos + 1].has(Cell.PushDeadCell);
+        bool vDead = cells[boxPos - w].has(Cell.PushDeadCell) && cells[boxPos + w].has(Cell.PushDeadCell);
+
         // if it's free either horizontally or vertically, then it's movable
         int H1 = table[boxPos - 1];
         int H2 = table[boxPos + 1];
-        if (H1 < BLOCKED && H2 < BLOCKED) return true;
+        if (H1 < BLOCKED && H2 < BLOCKED && !hDead) return true;
 
-        var w = width;
         int V1 = table[boxPos - w];
         int V2 = table[boxPos + w];
-        if (V1 < BLOCKED && V2 < BLOCKED) return true;
+        if (V1 < BLOCKED && V2 < BLOCKED && !vDead) return true;
 
         // temporarily mark the box so we avoid recursive loops
         markedPositions.MarkPos(boxPos);
@@ -448,8 +454,9 @@ public class PlayerReachable
         // #$      #
         // Now (... || H1 < BLOCKED) fails because there's a WALL to the left of the box in the corner, but we still need to mark the 
         // box on the right as blocked so we can check, and if it's not on a goal position, this is a deadlock!
-        if ((H1 == BOX ? isBoxPushable(boxPos - 1) : H1 != WALL) & (H2 == BOX ? isBoxPushable(boxPos + 1) : H2 != WALL) ||
-            (V1 == BOX ? isBoxPushable(boxPos - w) : V1 != WALL) & (V2 == BOX ? isBoxPushable(boxPos + w) : V2 != WALL))
+        // (a dead-cell axis has no boxes next to the box to mark: a box on a dead cell is never in a valid state)
+        if (!hDead && ((H1 == BOX ? isBoxPushable(boxPos - 1) : H1 != WALL) & (H2 == BOX ? isBoxPushable(boxPos + 1) : H2 != WALL)) ||
+            !vDead && ((V1 == BOX ? isBoxPushable(boxPos - w) : V1 != WALL) & (V2 == BOX ? isBoxPushable(boxPos + w) : V2 != WALL)))
         {
             markedPositions.UnmarkPos(boxPos);
             return true;
@@ -480,13 +487,16 @@ public class PlayerReachable
     {
         if (markedPositions.IsMarked(boxPos)) return false;
 
-        // if the next 2 cells are free in either of the 4 directions, then it's movable
-        if (table[boxPos - 1] < BLOCKED && table[boxPos - 2] < BLOCKED) return true;
-        if (table[boxPos + 1] < BLOCKED && table[boxPos + 2] < BLOCKED) return true;
+        // A pull in direction d puts the box on box + d: not possible if that's a (pull) dead cell, whatever the player does.
+        var cells = level.table;
+
+        // if the next 2 cells are free in either of the 4 directions (and the first one isn't dead), then it's movable
+        if (table[boxPos - 1] < BLOCKED && table[boxPos - 2] < BLOCKED && !cells[boxPos - 1].has(Cell.PullDeadCell)) return true;
+        if (table[boxPos + 1] < BLOCKED && table[boxPos + 2] < BLOCKED && !cells[boxPos + 1].has(Cell.PullDeadCell)) return true;
 
         var w = width;
-        if (table[boxPos - w] < BLOCKED && table[boxPos - w - w] < BLOCKED) return true;
-        if (table[boxPos + w] < BLOCKED && table[boxPos + w + w] < BLOCKED) return true;
+        if (table[boxPos - w] < BLOCKED && table[boxPos - w - w] < BLOCKED && !cells[boxPos - w].has(Cell.PullDeadCell)) return true;
+        if (table[boxPos + w] < BLOCKED && table[boxPos + w + w] < BLOCKED && !cells[boxPos + w].has(Cell.PullDeadCell)) return true;
 
         // temporarily mark the box so we avoid recursive loops
         markedPositions.MarkPos(boxPos);
@@ -497,7 +507,7 @@ public class PlayerReachable
         bool isPullable(int box, int dirOff)
         {
             int T1 = table[box + dirOff];
-            if (T1 == WALL) return false;
+            if (T1 == WALL || cells[box + dirOff].has(Cell.PullDeadCell)) return false;
 
             int T2 = table[box + dirOff + dirOff];
 
